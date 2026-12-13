@@ -1,0 +1,60 @@
+- insert:
+    - id: preset-codex-mode
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dsh-codex-mode
+        name: Codex Mode
+        description: Native shell, patch, image and user-question tools with temporary session archives
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              complete: true
+              includeRuntimeContext: false
+              prefix: !!js |-
+                (() => {
+                  const windows = process.platform === 'win32'
+                  const shell = 'shell_command'
+                  const system = windows ? 'Windows with PowerShell 7' : process.platform === 'darwin' ? 'macOS with Bash' : 'Linux with Bash'
+                  return `You are running in ${system}.
+                Available tools: \`${shell}\` (supports custom timeout), \`apply_patch\`, \`view_image\`, and \`ask_user_question\`.
+                On each new user message, past tool calls and tool outputs are archived to a temporary log file to keep context clean, while all user messages and your text responses remain in history. If you need earlier tool outputs, read or search the archived log file via \`${shell}\`.
+                A reply without a tool call ends the turn.\n`
+                })()
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: codex-shell
+            name: cordis:group
+            group: true
+            isolate:
+              shell: true
+            config:
+              - id: dsh-codex-mode
+                name: '@kannmu/dsh-codex-mode'
+                config:
+                  timeoutMs: 120000
+                  maxTimeoutMs: 14400000
+                  maxOutputBytes: 20480
+                  maxSpillBytes: 134217728
+              - id: tool-pwsh
+                name: '@deepseek-ai/dsh-tool-pwsh'
+                disabled: !!js process.platform !== 'win32'
+                config: &foreground
+                  enableRunInBackground: false
+                  promoteOnTimeout: false
+              - id: tool-bash
+                name: '@deepseek-ai/dsh-tool-bash'
+                disabled: !!js process.platform === 'win32'
+                config: *foreground
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: false
+              readImage: true
+              write: false
+              edit: false
+              applyPatch: true
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'

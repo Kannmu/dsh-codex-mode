@@ -1,0 +1,6 @@
+node_modules/
+*.tgz
+*.jsonl
+*.log
+.env*
+*.local.ps1
