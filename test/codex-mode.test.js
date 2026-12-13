@@ -41,6 +41,7 @@ const delta = (value, index = 0) => ({ type: 'text-delta', index, text: value })
 const call = (id, name, args, index = 1) => ({ type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: JSON.stringify(args) } })
 const shellFields = ['command', 'timeout_s']
 const shellArgs = command => ({ command })
+const patchArgs = body => ({ input: `*** Begin Patch\n${body}\n*** End Patch` })
 const shell = (id, command, args) => call(id, shellName, { ...shellArgs(command), ...args })
 const consoleProbe = `Add-Type -Name ConsoleProbe -Namespace CodexMode -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();'`
 const encodePwsh = script => Buffer.from(script, 'utf16le').toString('base64')
@@ -670,9 +671,10 @@ test('the real OpenAI-compatible adapter sends native startup context and stable
     for await (const chunk of req) raw += chunk
     const n = wire.push(JSON.parse(raw))
     const first = n === 1
-    const delta = first ? { role: 'assistant', content: 'calling', tool_calls: [{ index: 0, id: 'call_fixture', type: 'function', function: {
-      name: shellName, arguments: JSON.stringify(shellArgs("echo 'wire fixture'")),
-    } }] } : { role: 'assistant', content: n === 2 ? 'reply' : 'done' }
+    const delta = first ? { role: 'assistant', content: 'calling', tool_calls: [
+      { index: 0, id: 'call_fixture', type: 'function', function: { name: shellName, arguments: JSON.stringify(shellArgs("echo 'wire fixture'")) } },
+      { index: 1, id: 'call_patch', type: 'function', function: { name: 'apply_patch', arguments: JSON.stringify(patchArgs('*** Add File: chat.txt\n+chat')) } },
+    ] } : { role: 'assistant', content: n === 2 ? 'reply' : 'done' }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     for (const choice of [{ delta, finish_reason: null }, { delta: {}, finish_reason: first ? 'tool_calls' : 'stop' }]) {
       res.write(`data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 0, model: 'fixture', choices: [{ index: 0, ...choice }] })}\n\n`)
@@ -705,19 +707,21 @@ test('the real OpenAI-compatible adapter sends native startup context and stable
   }
   assert.deepEqual(wire[1].messages.slice(0, wire[0].messages.length), wire[0].messages)
   assert.match(JSON.stringify(wire[1].messages.find(m => m.role === 'tool')), /wire fixture/)
+  assert.match(JSON.stringify(wire[1].messages.find(m => m.tool_call_id === 'call_patch')?.content), /Success\./)
+  assert.equal((await readFile(join(f.dir, 'chat.txt'), 'utf8')).trim(), 'chat')
   assert.ok(!wire[2].messages.some(m => m.role === 'tool' || m.tool_calls?.length))
   assert.match(JSON.stringify(wire[2].messages), /calling.*reply.*continue/)
 })
 
-test('Responses replays signed whitespace, reasoning and paired tool results until the next turn', { timeout: 15_000 }, async t => {
+test('Responses sends apply_patch as a function and replays paired results, whitespace and reasoning until the next turn', { timeout: 15_000 }, async t => {
   const wire = []
   const message = (id, value, phase = 'commentary') => ({
     id, type: 'message', role: 'assistant', status: 'completed', phase,
     content: [{ type: 'output_text', text: value, annotations: [] }],
   })
-  const patchCall = { type: 'apply_patch_call', id: 'ap_fixture', call_id: 'call_patch', status: 'completed',
-    operation: { type: 'create_file', path: 'sample.txt', diff: '+sample' } }
-  const failedCall = { ...patchCall, id: 'ap_missing', call_id: 'call_missing', operation: { type: 'delete_file', path: 'missing.txt' } }
+  const patchCall = { type: 'function_call', name: 'apply_patch', id: 'fc_patch', call_id: 'call_patch', status: 'completed',
+    arguments: JSON.stringify(patchArgs('*** Add File: sample.txt\n+sample')) }
+  const failedCall = { ...patchCall, id: 'fc_missing', call_id: 'call_missing', arguments: JSON.stringify(patchArgs('*** Delete File: missing.txt')) }
   const space = message('msg_space', ' ')
   const zeroWidth = message('msg_zero_width', '\u200b')
   const reasoning = {
@@ -762,13 +766,21 @@ test('Responses replays signed whitespace, reasoning and paired tool results unt
   for (const request of [wire[0], wire[2]]) {
     assert.match(JSON.stringify([request.instructions, request.input]), /You are running in/)
   }
-  assert.deepEqual(wire[0].tools.map(t => t.name ?? t.type).sort(), ['apply_patch', 'ask_user_question', shellName, 'view_image'])
-  assert.ok(wire[0].tools.some(t => t.type === 'apply_patch'))
-  assert.deepEqual(wire[1].input.filter(i => i.type === 'apply_patch_call'), [patchCall, failedCall])
-  const results = wire[1].input.filter(i => i.type === 'apply_patch_call_output')
-  assert.deepEqual(results.map(i => [i.call_id, i.status]), [['call_patch', 'completed'], ['call_missing', 'failed']], JSON.stringify(results))
+  for (const request of wire) {
+    assert.ok(request.tools.every(tool => tool.type === 'function'))
+    assert.ok(!request.input.some(item => item.type?.startsWith('apply_patch')))
+  }
+  assert.deepEqual(wire[0].tools.map(t => t.name).sort(), ['apply_patch', 'ask_user_question', shellName, 'view_image'])
+  const patchSchema = wire[0].tools.find(tool => tool.name === 'apply_patch').parameters
+  assert.equal(patchSchema.properties.input.type, 'string')
+  assert.ok(patchSchema.required.includes('input'))
+  const calls = wire[1].input.filter(i => i.type === 'function_call' && i.name === 'apply_patch')
+  assert.deepEqual(calls.map(i => [i.call_id, i.arguments]), [patchCall, failedCall].map(i => [i.call_id, i.arguments]))
+  const results = wire[1].input.filter(i => i.type === 'function_call_output')
+  assert.deepEqual(results.map(i => i.call_id), [tool.call_id, patchCall.call_id, failedCall.call_id])
+  assert.match(JSON.stringify(results[1].output), /Success\./)
+  assert.match(JSON.stringify(results[2].output), /missing\.txt/)
   assert.equal((await readFile(join(f.dir, 'sample.txt'), 'utf8')).trim(), 'sample')
-  assert.ok(!wire[2].input.some(item => item.type?.startsWith('apply_patch')))
   const schema = wire[0].tools.find(tool => tool.name === shellName)
   assert.deepEqual(Object.keys(schema.parameters.properties).sort(), shellFields)
   assert.deepEqual(wire[1].input.slice(0, wire[0].input.length), wire[0].input)

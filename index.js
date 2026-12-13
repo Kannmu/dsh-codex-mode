@@ -11,7 +11,6 @@ import { scopeOf } from '@deepseek-ai/dsh-scope'
 import * as sessionApi from '@deepseek-ai/dsh-session'
 import { estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import * as pipeline from '@deepseek-ai/dsh-tools/pipeline'
-import { bindResponses, preparePatch } from './responses.js'
 import { archive, plain } from './archive.js'
 
 // DSH moved plugin records and native tool dispatch in separate releases.
@@ -373,7 +372,6 @@ export default class CodexMode extends SandboxExecutor {
     ctx.sessions.registerMessageProjection(projection)
     ctx.effect(() => async () => { this.#stop.abort(); await Promise.allSettled(this.#running) })
     installTools(ctx, config)
-    bindResponses(ctx)
     // DSH refreshes the required directory even after pre-step. Shadow only its
     // presentation within this preset; directory resolution remains native.
     ctx.systemPrompt.context({
@@ -393,7 +391,7 @@ export default class CodexMode extends SandboxExecutor {
         messages: remote ? messages : messages.filter(message => !instructions(message)),
       }
     }, { prepend: true })
-    ctx.on('tools/pre-execute', (exec, next) => (exec.name === 'apply_patch' ? preparePatch(exec) : prepareShellArgs(exec, config)) ?? next(), { prepend: true })
+    ctx.on('tools/pre-execute', (exec, next) => prepareShellArgs(exec, config) ?? next(), { prepend: true })
     ctx.on('tools/execute', (exec, next) => exec.name === shellName ? activeCall.run(exec, next) : next())
     // Returning the native value explicitly also makes outer save-token middleware skip rewriting it.
     ctx.on('tools/post-execute', async (exec, result) => {

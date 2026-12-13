@@ -10,8 +10,8 @@ Install `@kannmu/dsh-codex-mode` from `https://registry.npmjs.org/`, then choose
 
 - `ask_user_question` uses the native DSH question UI and waits for the answer. Answers are tool results and move into the temporary archive on the next user turn.
 - `view_image` uses the native DSH `read_image` schema and executor.
-- `apply_patch` requires a Responses model with native patch support. Select `openai-responses` for all four tools. The adapter forwards create, update and delete operations to DSH `tool-fs` and replays paired `apply_patch_call` and `apply_patch_call_output` items. Ordinary Chat Completions patch inputs are rejected.
-- Tested against DSH 0.2.2-rc.5 with a local Responses endpoint. The bridge uses the internal pi-ai adapter `streamWithSnapshot` method to pass per-request callbacks. Changes to DSH internals can affect compatibility.
+- `apply_patch` is a standard function tool on both Responses and Chat Completions. DSH `tool-fs` accepts patch text in the `input` field and handles file creation, updates, moves and deletion. Providers only need to support function calling.
+- Tested against DSH 0.2.2-rc.5 with local Responses and Chat Completions endpoints.
 
 ## Behavior
 
