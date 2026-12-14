@@ -4,12 +4,12 @@ import { lstat, mkdir, open, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
-import { promisify, stripVTControlCharacters } from 'node:util'
+import { promisify } from 'node:util'
 
 const cursors = new WeakMap()
 const hardened = new Set()
 const run = promisify(execFile)
-export const plain = text => stripVTControlCharacters(text).replace(/[\x1b\x90\x98\x9b-\x9f]/g, '')
+const MAX_PLAIN_LINE = 64 * 1024
 const imageExtension = type => ({ 'image/jpeg': '.jpg', 'image/png': '.png', 'image/gif': '.gif', 'image/webp': '.webp' })[type] ?? '.img'
 
 function renderArgs(raw) {
@@ -88,15 +88,80 @@ function stripAnsiChunk(text, state) {
   return output
 }
 
-async function streamPlain(log, file) {
-  const decoder = new StringDecoder('utf8')
-  const state = { kind: 'normal' }
-  for await (const chunk of file.createReadStream({ highWaterMark: 16 * 1024, autoClose: false })) {
-    const text = stripAnsiChunk(decoder.write(chunk), state)
-    if (text) await log.writeFile(text)
+function renderPlainChunk(text, state) {
+  const chunks = []
+  let line = state.line
+  let lineBytes = state.lineBytes
+  let reset = state.reset
+  let overflowed = state.overflowed
+  const emit = value => { if (value) chunks.push(value) }
+  const append = value => {
+    line += value
+    lineBytes += Buffer.byteLength(value)
+    if (lineBytes >= MAX_PLAIN_LINE) {
+      emit(line)
+      line = ''
+      lineBytes = 0
+      overflowed = true
+    }
   }
-  const text = stripAnsiChunk(decoder.end(), state)
-  if (text) await log.writeFile(text)
+  for (const char of text) {
+    if (char === '\r') {
+      reset = true
+      continue
+    }
+    if (char === '\n') {
+      append(reset ? '\r\n' : '\n')
+      emit(line)
+      line = ''
+      lineBytes = 0
+      reset = false
+      overflowed = false
+      continue
+    }
+    if (reset) {
+      line = ''
+      lineBytes = 0
+      overflowed = false
+      reset = false
+    }
+    append(char)
+  }
+  state.line = line
+  state.lineBytes = lineBytes
+  state.reset = reset
+  state.overflowed = overflowed
+  return chunks
+}
+
+function finishPlain(state) {
+  const chunks = []
+  if (state.line) chunks.push(state.line)
+  state.line = ''
+  state.lineBytes = 0
+  state.reset = false
+  state.overflowed = false
+  return chunks
+}
+
+function plainWithAnsiState(text, ansiState) {
+  const output = []
+  const state = { line: '', lineBytes: 0, reset: false, overflowed: false }
+  output.push(...renderPlainChunk(stripAnsiChunk(text, ansiState), state), ...finishPlain(state))
+  return output.join('')
+}
+
+export const plain = text => plainWithAnsiState(String(text), { kind: 'normal' })
+
+export async function streamPlain(log, file) {
+  const decoder = new StringDecoder('utf8')
+  const ansiState = { kind: 'normal' }
+  const state = { line: '', lineBytes: 0, reset: false, overflowed: false }
+  for await (const chunk of file.createReadStream({ highWaterMark: 16 * 1024, autoClose: false })) {
+    for (const text of renderPlainChunk(stripAnsiChunk(decoder.write(chunk), ansiState), state)) await log.writeFile(text)
+  }
+  for (const text of renderPlainChunk(stripAnsiChunk(decoder.end(), ansiState), state)) await log.writeFile(text)
+  for (const text of finishPlain(state)) await log.writeFile(text)
 }
 
 async function writeOutput(log, { stdout, stderr, exitCode, timedOut, signal, stopped, sandbox }, fallback) {

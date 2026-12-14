@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -25,7 +25,8 @@ import Subprocess from '@deepseek-ai/dsh-subprocess-local'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { archive } from '../archive.js'
+import { archive, plain, streamPlain } from '../archive.js'
+import { preview } from '../index.js'
 import manifest from '../package.json' with { type: 'json' }
 
 const windows = process.platform === 'win32'
@@ -166,7 +167,7 @@ test('bundle selects exactly one matching shell and prompt per host', () => {
     assert.equal(includeRuntimeContext, false)
     assert.equal(prefix, [
       'You are running in ' + system + '.',
-      'Available tools: `' + name + '` (supports custom timeout), `apply_patch`, `read_image`, and `request_user_input`.',
+       'Available tools: `' + name + '`, `apply_patch`, `read_image`, and `request_user_input`.',
       'On each new user message, past tool calls and tool outputs are archived to a temporary log file to keep context clean, while all user messages and your text responses remain in history. If you need earlier tool outputs, read or search the archived log file via `' + name + '`.',
       'A reply without a tool call ends the turn.',
       '',
@@ -250,8 +251,8 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
     assert.deepEqual(tools.map(tool => tool.name).sort(), toolNames)
     const schema = tools.find(tool => tool.name === shellName)
     assertShellSchema(schema, shellName)
-    assert.deepEqual(messages[0].content, [text(sys)])
-    assert.ok(messages.every(m => ['system-prompt', 'user', 'model', 'tool'].includes(m.source.kind)))
+     assert.deepEqual(messages.find(m => m.role === 'system')?.content, [text(sys)])
+     assert.ok(messages.every(m => ['system-prompt', 'user', 'model', 'tool', 'codex-mode-cwd'].includes(m.source.kind)))
     if (i > 0) assert.deepEqual(messages.slice(0, requests[i - 1].messages.length), requests[i - 1].messages)
   }
   assert.equal(f.unrelated(), 0)
@@ -262,7 +263,8 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   assert.equal(full, 'HEAD' + '界'.repeat(25000) + 'TAIL')
   const head = 'HEAD' + '界'.repeat(Math.floor((6144 - 4) / 3))
   const tail = '界'.repeat(Math.floor((14336 - 4) / 3)) + 'TAIL'
-  assert.ok(allText(requests[2].messages).some(value => value.includes(`${head}\n[${Buffer.byteLength(full) - 20480} bytes omitted]\n${tail}`)))
+  const omitted = Buffer.byteLength(full) - Buffer.byteLength(head) - Buffer.byteLength(tail)
+  assert.ok(allText(requests[2].messages).some(value => value.includes(`${head}\n[${omitted} bytes omitted]\n${tail}`)))
   const image = requests[0].tools.find(t => t.name === 'read_image')
   assert.deepEqual(image.parameters.required, ['file_path'])
   assert.equal(image.parameters.properties.file_path.type, 'string')
@@ -270,7 +272,9 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   agent.followup(user('第二条'))
   await agent.whenIdle()
   assert.deepEqual(errors, [])
-  assert.deepEqual(allText(requests[5].messages).filter(s => !s.startsWith('[Earlier')), [sys, '第一条 原样  ', '开始', '中间', '看图', '完成', '最终回复', '第二条'])
+  assert.deepEqual(allText(requests[5].messages).filter(s => !s.startsWith('[Earlier')),
+    [sys, `Working directory: ${dir}`, '第一条 原样  ', '开始', '中间', '看图', '完成', '最终回复', '第二条'])
+  assert.equal(requests[5].messages.filter(m => m.source.kind === 'codex-mode-cwd').length, 1)
   assert.ok(!blocks(requests[5].messages).some(block => ['tool-call', 'reasoning'].includes(block.type)))
   assert.deepEqual(requests[5].messages.find(m => m.source.kind === 'user').content, [text('第一条 原样  ')])
   assert.equal(blocks(requests[5].messages).filter(block => block.type === 'image').length, 0)
@@ -328,6 +332,58 @@ test('spills preserve literal stream markers, UTF-8, split ANSI escapes and late
   assert.deepEqual((await logged(dir)).map(e => e.body), ['both', 'only', 'expired'].map(id => `Call ID: ${id}\nError: no\npreview\nafter`))
 })
 
+test('large spill preview budgets cleaned UTF-8 bytes and reports cleaned omissions', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-codex-preview-'))
+  const path = join(dir, 'spill')
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const raw = `HEAD\n${'X'.repeat(30_000)}\x1b[31mY\x1b[0m\rprogress\rfinal\n${'界'.repeat(30_000)}\nTAIL`
+  await writeFile(path, raw)
+  const result = await preview({ truncated: true, spillPath: path, text: '' })
+  assert.ok(Buffer.byteLength(result.text.split('\n[', 1)[0]) <= 6144)
+  assert.ok(Buffer.byteLength(result.text.split('\n').at(-1)) <= 14336)
+  assert.match(result.text, /\n\[\d+ bytes omitted\]\n/)
+  assert.doesNotMatch(result.text, /\x1b|progress/)
+})
+
+test('plain preserves CRLF and flushes a terminal carriage return', () => {
+  assert.equal(plain('Done!\r\n'), 'Done!\r\n')
+  assert.equal(plain('Done!\r'), 'Done!')
+  assert.equal(plain('old\rnew'), 'new')
+  assert.equal(plain('\x1b[31m界\x1b[0m\rprogress\rDone!'), 'Done!')
+})
+
+test('streamPlain preserves split carriage-return boundaries and bounds long lines', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-codex-plain-'))
+  const path = join(dir, 'spill')
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeFile(path, Buffer.concat([
+    Buffer.from('old\r'), Buffer.from('new\r'), Buffer.from('\nnext\n'),
+    Buffer.from('x'.repeat(70 * 1024)), Buffer.from('\nend'),
+  ]))
+  const file = await open(path, 'r')
+  const chunks = []
+  try {
+    await streamPlain({ async writeFile(value) { chunks.push(value) } }, file)
+  } finally {
+    await file.close()
+  }
+  const result = chunks.join('')
+  assert.match(result, /^new\r\nnext\n/)
+  assert.match(result, /x{65536}/)
+  assert.match(result, /\nend$/)
+  assert.doesNotMatch(result, /old/)
+})
+
+test('preview returns cleaned short spills without an omission marker', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-codex-preview-short-'))
+  const path = join(dir, 'spill')
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeFile(path, '\x1b[32mfirst\x1b[0m\rworking\rDone!\nsecond')
+  const result = await preview({ truncated: true, spillPath: path, text: '' })
+  assert.equal(result.text, 'Done!\nsecond')
+  assert.doesNotMatch(result.text, /omitted/)
+})
+
 test('repeated context pressure archives older steps and keeps the latest complete tool batch', { timeout: 25_000 }, async t => {
   const f = await fixture(t, [
     ...Array.from({ length: 7 }, (_, i) => () => {
@@ -352,7 +408,7 @@ test('repeated context pressure archives older steps and keeps the latest comple
   const notice = `[Earlier tool calls and outputs archived to: ${archivePath(f.dir)}]`
   const notices = []
   for (const [i, step] of [5, 7].entries()) {
-    const messages = f.requests[step].messages.slice(1) // leading system prompt
+    const messages = f.requests[step].messages.filter(message => !['system-prompt', 'codex-mode-cwd'].includes(message.source.kind))
     const prose = Array.from({ length: step }, (_, i) => `progress ${i + 1}  `)
     assert.deepEqual(messages.slice(0, step).map(m => m.content), ['start  ', ...prose.slice(0, -1)].map(value => [text(value)]))
     const [assistant, ...tail] = messages.slice(step)
@@ -397,7 +453,7 @@ test('unchanged text-only follow-ups continue the request series', async t => {
       assert.deepEqual(f.errors, [])
       assert.equal(f.requests.length, 3)
       for (const [i, { messages }] of f.requests.entries()) {
-        if (i > 0) assert.deepEqual(messages.slice(0, -2), f.requests[i - 1].messages)
+         if (i > 0) assert.deepEqual(messages.slice(0, f.requests[i - 1].messages.length), f.requests[i - 1].messages)
         assert.equal(messages.filter(m => m.source.kind === 'agent-instructions').length, baseline ? 1 : 0)
       }
       const events = f.agent.session.snapshotEvents()
@@ -611,6 +667,28 @@ test('foreground deadlines kill rather than promote; closed stdin and native err
   assert.match(outputs[3], /foreground/)
 })
 
+test('PowerShell startup keeps the headless output channel clean', { skip: !windows, timeout: 15_000 }, async t => {
+  const command = `
+    @(
+      $Error.Count,
+      [int]$OutputEncoding.CodePage,
+      [int][Console]::InputEncoding.CodePage,
+      [int][Console]::OutputEncoding.CodePage,
+      $ProgressPreference,
+      $FormatEnumerationLimit,
+      $PSDefaultParameterValues['Out-File:Width'],
+      $PSDefaultParameterValues['Out-String:Width'],
+      $LASTEXITCODE
+    ) -join '|'
+  `
+  const f = await fixture(t, [() => [shell('startup', command)], () => [delta('done')]])
+  f.agent.followup(user('inspect startup'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  const output = allText(f.requests.at(-1).messages.filter(m => m.role === 'tool')).join('').trim()
+  assert.match(output, /^0\|65001\|65001\|65001\|SilentlyContinue\|-1\|4096\|4096\|$/m)
+})
+
 test('cold session replay resumes the plain text log from the persisted session cursor', { timeout: 20_000 }, async t => {
   const multiline = windows
     ? "1..700 | ForEach-Object { \"行 $_\" }; '<<<END:777>>>'; '<<<SEQ:777 tool/result>>>'"
@@ -641,7 +719,8 @@ test('cold session replay resumes the plain text log from the persisted session 
   restored.agent.followup(user('three'))
   await restored.agent.whenIdle()
   assert.deepEqual(f.errors, [])
-  assert.deepEqual(allText(f.requests[4].messages.filter(m => m.source.kind !== 'codex-mode-archive')).slice(-4), ['two', 'middle', 'turn two', 'three'])
+  assert.deepEqual(allText(f.requests[4].messages.filter(m => !['codex-mode-archive', 'system-prompt'].includes(m.source.kind))).slice(-5),
+    ['turn one', 'two', 'middle', 'turn two', 'three'])
   const after = await logged(f.dir)
   assert.deepEqual(after.slice(0, before.length), before)
   assert.deepEqual(after.filter(e => e.type === 'tool/result').map(e => e.callId), ['before', 'middle'])

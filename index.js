@@ -11,7 +11,7 @@ import { scopeOf } from '@deepseek-ai/dsh-scope'
 import * as sessionApi from '@deepseek-ai/dsh-session'
 import { estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import * as pipeline from '@deepseek-ai/dsh-tools/pipeline'
-import { archive, plain } from './archive.js'
+import { archive, plain, streamPlain } from './archive.js'
 
 // DSH moved plugin records and native tool dispatch in separate releases.
 const require = createRequire(import.meta.url)
@@ -25,15 +25,32 @@ const BACKEND_NAMES = new Map([[shellName, shellBackend], ['request_user_input',
 const TOOLS = new Set([...BACKEND_NAMES.keys(), 'read_image', 'apply_patch'])
 const HEAD_PREVIEW = 6 * 1024
 const TAIL_PREVIEW = 14 * 1024
+const PREVIEW_BUDGET = HEAD_PREVIEW + TAIL_PREVIEW
+const CWD_KIND = 'codex-mode-cwd'
+const CWD_TEXT = /^Working directory: (.*)$/
 const escalationHint = /(?:^|\r?\n)\[sandbox: escalation available[^\r\n\]]*\](?=\r?\n|$)/g
 const activeCall = new AsyncLocalStorage()
 const pendingSpills = new WeakMap()
 const sessionSpills = new WeakMap()
 const retries = new WeakMap()
 const human = message => message?.source?.kind === 'user'
-const instructions = message => message?.source.kind === 'agent-instructions'
-const nativeContext = message => instructions(message)
+const instructions = message => message?.source?.kind === 'agent-instructions'
+const cwdContext = message => message?.source?.kind === CWD_KIND
+const nativeContext = message => instructions(message) || cwdContext(message)
 const admitted = message => human(message) || nativeContext(message)
+
+function cwdOf(message) {
+  if (!cwdContext(message)) return undefined
+  if (typeof message.source.cwd === 'string') return message.source.cwd
+  return message.content.length === 1 ? message.content[0].text.match(CWD_TEXT)?.[1] : undefined
+}
+
+function createCwdMessage(cwd) {
+  return createUserMessage({
+    source: { kind: CWD_KIND, cwd },
+    content: [{ type: 'text', text: `Working directory: ${cwd}` }],
+  })
+}
 
 export function describeShell(schema, config) {
   const maximum = config.maxTimeoutMs.get()
@@ -129,17 +146,68 @@ export async function preview(output) {
   if (!output.truncated || !output.spillPath) return { ...output, text: plain(output.text) }
   const file = await open(output.spillPath, 'r')
   try {
-    const { size } = await file.stat()
-    const headLength = Math.min(HEAD_PREVIEW, Math.floor(size / 3))
-    const tailLength = Math.min(TAIL_PREVIEW, size - headLength)
-    const head = Buffer.alloc(headLength)
-    const tail = Buffer.alloc(tailLength)
-    await file.read(head, 0, head.length, 0)
-    await file.read(tail, 0, tail.length, size - tail.length)
-    const start = tail.findIndex(byte => (byte & 0xc0) !== 0x80)
-    const text = `${new StringDecoder('utf8').write(head)}\n[${size - head.length - tail.length} bytes omitted]\n${tail.subarray(start < 0 ? tail.length : start).toString('utf8')}`
-    return { ...output, text: plain(text) }
+    let size = 0
+    let head = Buffer.alloc(0)
+    let tail = Buffer.alloc(0)
+    let small = Buffer.alloc(0)
+    const capture = { async writeFile(text) {
+      const chunk = Buffer.from(text)
+      size += chunk.length
+      if (head.length < HEAD_PREVIEW) head = Buffer.concat([head, chunk.subarray(0, HEAD_PREVIEW - head.length)])
+      tail = Buffer.concat([tail, chunk]).subarray(-TAIL_PREVIEW)
+      if (small) {
+        small = Buffer.concat([small, chunk])
+        if (small.length > PREVIEW_BUDGET) small = null
+      }
+    } }
+    await streamPlain(capture, file)
+    if (small) return { ...output, text: decodeUtf8(small) }
+    const headPreview = takeHead(decodeUtf8(head), HEAD_PREVIEW)
+    const tailPreview = takeTail(decodeUtf8(tail, firstUtf8Byte(tail)), TAIL_PREVIEW)
+    const omitted = Math.max(0, size - Buffer.byteLength(headPreview) - Buffer.byteLength(tailPreview))
+    return { ...output, text: `${headPreview}\n[${omitted} bytes omitted]\n${tailPreview}` }
   } finally { await file.close() }
+}
+
+function decodeUtf8(bytes, start = 0) {
+  const decoder = new StringDecoder('utf8')
+  return decoder.write(bytes.subarray(start)) + decoder.end()
+}
+
+function firstUtf8Byte(bytes) {
+  let start = 0
+  while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++
+  return start
+}
+
+function takeHead(text, budget) {
+  let bytes = 0
+  let end = 0
+  for (const char of text) {
+    const length = Buffer.byteLength(char)
+    if (bytes + length > budget) break
+    bytes += length
+    end += char.length
+  }
+  const cut = text.slice(0, end)
+  const newline = cut.lastIndexOf('\n')
+  if (newline >= 0 && Buffer.byteLength(cut.slice(0, newline)) >= 1024) return cut.slice(0, newline).replace(/\r$/, '')
+  return cut
+}
+
+function takeTail(text, budget) {
+  let bytes = 0
+  let start = text.length
+  for (const char of [...text].reverse()) {
+    const length = Buffer.byteLength(char)
+    if (bytes + length > budget) break
+    bytes += length
+    start -= char.length
+  }
+  const cut = text.slice(start)
+  const newline = cut.indexOf('\n')
+  if (newline >= 0 && Buffer.byteLength(cut.slice(newline + 1)) >= 1024) return cut.slice(newline + 1)
+  return cut
 }
 
 function retained(message) {
@@ -162,12 +230,18 @@ export const projection = {
     const { through, noticeSeq, refresh } = event.data
     if (!Number.isSafeInteger(through) || through < 0 || through >= event.seq) throw new Error('Invalid codex-mode archive boundary')
     const edits = new Map()
+    const cwdSeqs = nodes.filter(seq => {
+      const message = messages.has(seq) ? messages.get(seq) : original(events[seq - baseSeq])
+      return cwdContext(message)
+    })
+    const latestCwd = cwdSeqs.at(-1)
     for (const seq of nodes) {
       const raw = original(events[seq - baseSeq])
       const message = messages.has(seq) ? messages.get(seq) : raw
       // Notices and instructions can be newer than the retained tool boundary.
-      if ((message?.source.kind === MARKER && seq < noticeSeq) ||
-          (instructions(message) && seq < refresh?.instructionsBefore)) {
+      if ((message?.source?.kind === MARKER && seq < noticeSeq) ||
+          (instructions(message) && seq < refresh?.instructionsBefore) ||
+          (cwdContext(message) && (seq !== latestCwd || seq < refresh?.cwdBefore))) {
         edits.set(seq, null)
       } else if (seq <= through) {
         const text = retained(message)
@@ -251,12 +325,14 @@ function projectedTokens(ctx, session, nodes, pending, provider, model, header, 
 
 // The native pre-step loader normally sends only *changes*. A new request
 // series needs the complete current baseline instead of a chain of deltas.
-async function refreshContext(ctx, agent, nodes, pending, signal) {
+async function refreshContext(ctx, agent, nodes, pending, signal, forceCwd = false) {
   const { session } = agent
   const refresh = {}
-  // A remote execution host must use DSH's own remote discovery, never local paths.
-  if (ctx.workingDirectory.host?.(session)) return refresh
   const cwd = await ctx.workingDirectory.ensure(agent, signal)
+  const priorCwd = [...nodes, ...pending].findLast(cwdContext)
+  if (forceCwd || cwdOf(priorCwd) !== cwd) {
+    if (priorCwd) refresh.cwdBefore = session.seq
+  }
   const baseline = await loadBaselineInstructions({ cwd, maxBytes: 65536, signal }, ctx.fs)
   signal.throwIfAborted()
   const updates = pending.filter(instructions)
@@ -280,6 +356,15 @@ async function refreshContext(ctx, agent, nodes, pending, signal) {
     }), { surfaceOp: 'append' })
   }
   return refresh
+}
+
+async function ensureCwdContext(ctx, agent, messages, signal, force = false) {
+  const session = agent.session
+  if (messages.some(cwdContext) && !force) return messages
+  const cwd = await ctx.workingDirectory.ensure(agent, signal)
+  const prior = session.deriveMessages().findLast(cwdContext)
+  if (!force && prior && cwdOf(prior) === cwd) return messages
+  return [createCwdMessage(cwd), ...messages.filter(message => !cwdContext(message))]
 }
 
 export async function fold(ctx, { agent, signal, modelSelection }, pending, overflow = 0) {
@@ -317,9 +402,9 @@ export async function fold(ctx, { agent, signal, modelSelection }, pending, over
   let noticeSeq = null
   let refresh
   if (!shouldFold && followup) {
-    refresh = await refreshContext(ctx, agent, nodes, pending, signal)
+     refresh = await refreshContext(ctx, agent, nodes, pending, signal)
     signal.throwIfAborted()
-    if (!refresh.instructionsBefore) return false
+    if (!refresh.instructionsBefore && !refresh.cwdBefore) return false
   } else {
     path = shouldFold ? await archive(session, through, ctx.attachments, sessionSpills.get(session)) : undefined
     signal.throwIfAborted()
@@ -329,24 +414,26 @@ export async function fold(ctx, { agent, signal, modelSelection }, pending, over
         source: { kind: MARKER }, content: [{ type: 'text', text: `[Earlier tool calls and outputs archived to: ${path}]` }],
       }), { surfaceOp: 'append' })
     }
-    refresh = await refreshContext(ctx, agent, nodes, pending, signal)
+    refresh = await refreshContext(ctx, agent, nodes, pending, signal, shouldFold)
     signal.throwIfAborted()
   }
   // A projection increments surface.contentGeneration. DSH therefore rebuilds
   // request/header (including the active schemas) even when retries skip pre-step.
   appendPluginRecord(session, RECORD, { through, noticeSeq, refresh })
-  return true
+  return refresh ?? true
 }
 
 // Refresh only the child process, preserving host and virtual environment precedence.
 const syncPath = String.raw`try {
   & {
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $raw = @($env:Path) + ('Machine','User' | ForEach-Object { try { [Environment]::GetEnvironmentVariable('Path', $_) } catch {} })
-    $env:Path = ($raw -join ';' -split ';' | ForEach-Object {
-      $d = [Environment]::ExpandEnvironmentVariables($_.Trim().Trim('"'))
+    $raw = @($env:Path)
+    foreach ($scope in @('Machine','User')) { try { $raw += [Environment]::GetEnvironmentVariable('Path', $scope) } catch {} }
+    $paths = foreach ($entry in ($raw -join ';' -split ';')) {
+      $d = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
       if ($d -and $seen.Add($d.TrimEnd('\','/'))) { $d }
-    }) -join ';'
+    }
+    $env:Path = $paths -join ';'
   }
 } catch {}`
 
@@ -358,13 +445,15 @@ class WindowsShell extends SandboxPwshExecutor {
     const start = hasSuffix ? last.slice(0, last.length - spec.command.length) : ''
     const command = hasSuffix ? spec.command : last
     if (!argv.slice(1, -2).some(arg => arg.toLowerCase() === '-noprofile')) argv.splice(1, 0, '-NoProfile')
+    if (!argv.slice(1, -2).some(arg => arg.toLowerCase() === '-noninteractive')) argv.splice(1, 0, '-NonInteractive')
     // Start-Process otherwise asks Windows for a fresh console, even from a hidden shell.
     // An explicit WindowStyle takes precedence. PowerShell excludes NoNewWindow from the Verb parameter set.
     const quietChildren = `$PSDefaultParameterValues['Start-Process:NoNewWindow'] = {
       param($binding)
       if ('WindowStyle' -notin $binding.BoundParameters) { $true }
     }`
-    argv[argv.length - 1] = `if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { ${start}$PSStyle.OutputRendering = 'PlainText'; ${syncPath} }; ${quietChildren}; ${command}`
+    const startup = `$utf8 = [Text.UTF8Encoding]::new($false); $OutputEncoding = $utf8; try { [Console]::InputEncoding = $utf8 } catch {}; try { [Console]::OutputEncoding = $utf8 } catch {}; $Error.Clear(); $ProgressPreference = 'SilentlyContinue'; $FormatEnumerationLimit = -1; $PSDefaultParameterValues['Out-File:Width'] = 4096; $PSDefaultParameterValues['Out-String:Width'] = 4096; `
+    argv[argv.length - 1] = `if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { ${start}${startup}${syncPath}; $PSStyle.OutputRendering = 'PlainText' }; ${quietChildren}; ${command}`
     return argv
   }
 }
@@ -395,11 +484,14 @@ export default class CodexMode extends SandboxExecutor {
       if (decision.kind !== 'enter') return decision
       const messages = decision.messages.filter(admitted)
       const changed = await fold(ctx, payload, messages)
-      if (!changed) return { ...decision, messages }
-      const remote = ctx.workingDirectory.host?.(payload.agent.session)
+      if (!changed) {
+       const visible = await ensureCwdContext(ctx, payload.agent, messages, payload.signal)
+        return { ...decision, messages: visible }
+      }
+      const visible = await ensureCwdContext(ctx, payload.agent, messages, payload.signal, Boolean(changed.cwdBefore))
       return {
         ...decision, startsRequestSeries: true,
-        messages: remote ? messages : messages.filter(message => !instructions(message)),
+        messages: visible.filter(message => !instructions(message)),
       }
     }, { prepend: true })
     ctx.on('tools/pre-execute', (exec, next) => {
