@@ -28,7 +28,7 @@ async function verifyRegistry(registry, integrity, timeout) {
         else {
           if (entry.name !== name || entry.version !== version || entry.dist?.integrity !== integrity) throw new Error('registry identity or integrity mismatch')
           const url = new URL(entry.dist.tarball)
-          if (url.origin !== registry.origin || !url.pathname.endsWith('/' + filename)) throw new Error('unexpected tarball URL')
+          if (url.origin !== registry.origin || !url.pathname.endsWith(`/dsh-codex-mode-${version}.tgz`)) throw new Error('unexpected tarball URL')
           const download = await fetch(url, { signal, cache: 'no-store' })
           if (!download.ok) pending = `tarball HTTP ${download.status}`
           else {

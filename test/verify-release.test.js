@@ -19,12 +19,13 @@ test('published verification waits for propagation and rejects corrupted downloa
   else await exec('npm', pack)
   const { name, version } = manifest
   const file = `kannmu-dsh-codex-mode-${version}.tgz`
+  const registryFile = `dsh-codex-mode-${version}.tgz`
   const bytes = await readFile(join(dir, file))
   const integrity = 'sha512-' + createHash('sha512').update(bytes).digest('base64')
   let requests = 0, corrupt = false
   const server = createServer((req, res) => {
-    if (req.url === '/' + file) return res.end(corrupt ? 'broken' : bytes)
-    const dist = { integrity, tarball: `${registry}/${file}` }
+    if (req.url === '/' + registryFile) return res.end(corrupt ? 'broken' : bytes)
+    const dist = { integrity, tarball: `${registry}/${registryFile}` }
     res.end(JSON.stringify(++requests === 1 ? {} : { 'dist-tags': { latest: version }, versions: { [version]: { name, version, dist } } }))
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
