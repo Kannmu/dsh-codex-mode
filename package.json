@@ -1,6 +1,6 @@
 {
   "name": "@kannmu/dsh-codex-mode",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "A Codex-compatible DeepSeek Harness preset with native shell, apply_patch, image viewing, user questions and private session archives",
   "type": "module",
   "main": "./index.js",
@@ -18,7 +18,8 @@
     "locale/*.json"
   ],
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "verify-release": "node scripts/verify-release.mjs"
   },
   "publishConfig": {
     "access": "public",

@@ -21,8 +21,8 @@ const MARKER = 'codex-mode-archive'
 const windows = process.platform === 'win32'
 const shellBackend = windows ? 'pwsh' : 'bash'
 const shellName = 'exec_command'
-const BACKEND_NAMES = new Map([[shellName, shellBackend], ['view_image', 'read_image'], ['request_user_input', 'ask_user_question']])
-const TOOLS = new Set([...BACKEND_NAMES.keys(), 'apply_patch'])
+const BACKEND_NAMES = new Map([[shellName, shellBackend], ['request_user_input', 'ask_user_question']])
+const TOOLS = new Set([...BACKEND_NAMES.keys(), 'read_image', 'apply_patch'])
 const HEAD_PREVIEW = 6 * 1024
 const TAIL_PREVIEW = 14 * 1024
 const escalationHint = /(?:^|\r?\n)\[sandbox: escalation available[^\r\n\]]*\](?=\r?\n|$)/g
@@ -70,12 +70,6 @@ function prepareShellArgs(exec, config) {
 
 function describeTool(tool, config) {
   if (tool.name === shellName) return describeShell(tool, config)
-  if (tool.name === 'view_image') return {
-    ...tool, description: 'Read a PNG/JPEG/WebP/GIF image. Large images are downscaled automatically.',
-    parameters: { type: 'object', required: ['path'], properties: {
-      path: { type: 'string' }, detail: { type: 'string', description: 'Accepted for compatibility. DSH controls image resolution.' },
-    } },
-  }
   if (tool.name === 'request_user_input') {
     const option = { type: 'object', required: ['label', 'description'], properties: {
       label: { type: 'string' }, description: { type: 'string' },
@@ -410,7 +404,6 @@ export default class CodexMode extends SandboxExecutor {
     }, { prepend: true })
     ctx.on('tools/pre-execute', (exec, next) => {
       if (exec.name === shellName) return prepareShellArgs(exec, config) ?? next()
-      if (exec.name === 'view_image') exec.arguments = Object.freeze({ file_path: exec.arguments?.path })
       if (exec.name === 'request_user_input') exec.arguments = Object.freeze({ questions: exec.arguments?.questions })
       return next()
     }, { prepend: true })

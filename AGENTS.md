@@ -30,8 +30,8 @@
   * 单次流式输出超过 `20 KiB` 溢盘，提供无 ANSI 的 `20 KiB`（前 `6 KiB` + 后 `14 KiB`）预览与溢盘路径。
 * **文件修改原语（`apply_patch`）**：
   * 通过 DSH 原生文件工具执行标准函数调用，`input` 接收补丁文本。
-* **视觉输入原语（`view_image`）**：
-  * 必填字符串 `path` 映射到原生 `read_image` 的 `file_path`。兼容并忽略可选 `detail`，由 DSH 控制分辨率。
+* **视觉输入原语（`read_image`）**：
+  * 直接使用 DSH 原生工具，以必填字符串 `file_path` 指定图片，由 DSH 控制分辨率。
 
 * **用户交互原语（`request_user_input`）**：必填 `questions` 数组，每项包含 `id`、`header`、`question` 和可选 `options`（每项含 `label`、`description`）。沿用 DSH 原生界面、同步等待和回答机制。
 
@@ -51,7 +51,7 @@
   3. **超窗异常兜底**：捕获 `CONTEXT_WINDOW_EXCEEDED` 与 `IMAGE_OFFLOAD_REQUIRED`，按 `1 步 -> 0 步` 分级退避折叠并重试（单步最多重试 2 次，杜绝死循环）。
 * **无损纯文本归档**：
   * 归档文件存放在宿主机系统临时目录的私有子目录（不污染项目工作区、`git status`、`rg` 搜索与网盘同步）。
-  * 归档时优先把可读的溢盘原文完整写入 `.log`，把历史图片按内容哈希去重写入私有 `-files/` 目录并在 `.log` 中记录可被 `view_image` 重开的本地路径。
+  * 归档时优先把可读的溢盘原文完整写入 `.log`，把历史图片按内容哈希去重写入私有 `-files/` 目录并在 `.log` 中记录可被 `read_image` 重开的本地路径。
   * 直接复用 Session 持久化记录 `plugin:codex-mode/archive` 作为游标，使用简单纯文本顺序追加；每次折叠仅保留最新 1 条归档位置提示。
 
 ### 4. 系统环境卫生：只做通用机制，不做单程序补丁

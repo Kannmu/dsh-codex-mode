@@ -30,7 +30,7 @@ import manifest from '../package.json' with { type: 'json' }
 
 const windows = process.platform === 'win32'
 const shellName = 'exec_command'
-const toolNames = ['apply_patch', shellName, 'request_user_input', 'view_image']
+const toolNames = ['apply_patch', shellName, 'read_image', 'request_user_input']
 const patch = fileURLToPath(new URL('../' + manifest.dsh.bundle.patch, import.meta.url))
 const [{ insert: [row] }] = loadOverlayPatches(manifest.name, patch)
 const baseUrl = new URL('../package.json', import.meta.url).href
@@ -46,6 +46,16 @@ const patchArgs = body => ({ input: `*** Begin Patch\n${body}\n*** End Patch` })
 const shell = (id, command, args) => call(id, shellName, { ...shellArgs(command), ...args })
 const consoleProbe = `Add-Type -Name ConsoleProbe -Namespace CodexMode -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();'`
 const encodePwsh = script => Buffer.from(script, 'utf16le').toString('base64')
+
+function assertFunctionTools(tools, api) {
+  assert.ok(tools.every(tool => tool.type === 'function'))
+  const functions = api === 'chat' ? tools.map(tool => tool.function) : tools
+  assert.deepEqual(functions.map(tool => tool.name).sort(), toolNames)
+  const patchTool = functions.find(tool => tool.name === 'apply_patch')
+  assert.equal(patchTool.parameters.type, 'object')
+  assert.equal(patchTool.parameters.properties.input.type, 'string')
+  assert.ok(patchTool.parameters.required.includes('input'))
+}
 
 async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-completions', maxTokens) {
   const ctx = new Context({ baseUrl })
@@ -156,7 +166,7 @@ test('bundle selects exactly one matching shell and prompt per host', () => {
     assert.equal(includeRuntimeContext, false)
     assert.equal(prefix, [
       'You are running in ' + system + '.',
-      'Available tools: `' + name + '` (supports custom timeout), `apply_patch`, `view_image`, and `request_user_input`.',
+      'Available tools: `' + name + '` (supports custom timeout), `apply_patch`, `read_image`, and `request_user_input`.',
       'On each new user message, past tool calls and tool outputs are archived to a temporary log file to keep context clean, while all user messages and your text responses remain in history. If you need earlier tool outputs, read or search the archived log file via `' + name + '`.',
       'A reply without a tool call ends the turn.',
       '',
@@ -217,7 +227,7 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   const f = await fixture(t, [
     () => [delta('开始'), shell('one', out, { timeout_ms: 600000, sandbox_permissions: 'require_escalated', justification: 'no wider' })],
     () => [delta('中间'), shell('two', large)],
-    () => [delta('看图'), call('image', 'view_image', { path: 'pixel.png' }), call('detail', 'view_image', { path: 'pixel.png', detail: 'original' }, 2)],
+    () => [delta('看图'), call('image', 'read_image', { file_path: 'pixel.png' }), call('image2', 'read_image', { file_path: 'pixel.png' }, 2)],
     () => [delta('完成'), call('blocked', 'unrelated_scoped', {})],
     () => [delta('最终回复')],
     () => [delta('第二轮')],
@@ -253,10 +263,9 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   const head = 'HEAD' + '界'.repeat(Math.floor((6144 - 4) / 3))
   const tail = '界'.repeat(Math.floor((14336 - 4) / 3)) + 'TAIL'
   assert.ok(allText(requests[2].messages).some(value => value.includes(`${head}\n[${Buffer.byteLength(full) - 20480} bytes omitted]\n${tail}`)))
-  const image = requests[0].tools.find(t => t.name === 'view_image').parameters
-  assert.deepEqual(image.required, ['path'])
-  assert.equal(image.properties.path.type, 'string')
-  assert.equal(image.properties.detail.type, 'string')
+  const image = requests[0].tools.find(t => t.name === 'read_image')
+  assert.deepEqual(image.parameters.required, ['file_path'])
+  assert.equal(image.parameters.properties.file_path.type, 'string')
   assert.equal(requests[3].messages.filter(m => m.role === 'tool' && m.content.some(block => block.type === 'image')).length, 2)
   agent.followup(user('第二条'))
   await agent.whenIdle()
@@ -569,7 +578,7 @@ test('shell validates milliseconds and forwards only native arguments', async t 
 })
 
 test('legacy names and non-whitelisted tools cannot dispatch', async t => {
-  const names = ['shell_command', 'ask_user_question', 'read_image', windows ? 'pwsh' : 'bash', 'write_stdin']
+  const names = ['shell_command', 'ask_user_question', windows ? 'pwsh' : 'bash', 'write_stdin']
   const f = await fixture(t, [...names.map(name => () => [call(name, name, {})]), () => [delta('done')]])
   const dispatched = []
   f.ctx.on('tools/execute', (exec, next) => { dispatched.push(exec.name); return next() })
@@ -722,7 +731,7 @@ test('the real OpenAI-compatible adapter sends native startup context and stable
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   assert.equal(wire.length, 3)
-  assert.deepEqual(wire[0].tools.map(tool => tool.function.name).sort(), toolNames)
+  for (const request of wire) assertFunctionTools(request.tools, 'chat')
   assert.deepEqual(wire[2].tools, wire[0].tools)
   assert.deepEqual(wire[2].messages[0], wire[0].messages[0])
   assert.ok(JSON.stringify(wire[2].messages).includes(JSON.stringify(archivePath(f.dir)).slice(1, -1)))
@@ -795,13 +804,9 @@ test('Responses sends apply_patch as a function and replays paired results, whit
     assert.match(JSON.stringify([request.instructions, request.input]), /You are running in/)
   }
   for (const request of wire) {
-    assert.ok(request.tools.every(tool => tool.type === 'function'))
+    assertFunctionTools(request.tools, 'responses')
     assert.ok(!request.input.some(item => item.type?.startsWith('apply_patch')))
   }
-  assert.deepEqual(wire[0].tools.map(t => t.name).sort(), toolNames)
-  const patchSchema = wire[0].tools.find(tool => tool.name === 'apply_patch').parameters
-  assert.equal(patchSchema.properties.input.type, 'string')
-  assert.ok(patchSchema.required.includes('input'))
   const calls = wire[1].input.filter(i => i.type === 'function_call' && i.name === 'apply_patch')
   assert.deepEqual(calls.map(i => [i.call_id, i.arguments]), [patchCall, failedCall].map(i => [i.call_id, i.arguments]))
   const results = wire[1].input.filter(i => i.type === 'function_call_output')
