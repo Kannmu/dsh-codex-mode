@@ -1,6 +1,6 @@
 # Codex Mode for DeepSeek Harness
 
-`dsh-codex-mode` is a minimal DSH preset exposing four native tools: `shell_command`, `apply_patch`, `view_image`, and `ask_user_question`. Runtime context is disabled in the persona; the stable prefix stays unchanged across folds.
+`dsh-codex-mode` is a single-threaded DSH preset with four tools. Runtime context is disabled and the persona prefix stays unchanged across folds.
 
 ## Install
 
@@ -8,14 +8,14 @@ Install `@kannmu/dsh-codex-mode` from `https://registry.npmjs.org/`, then choose
 
 ## Tools and compatibility
 
-- `ask_user_question` uses the native DSH question UI and waits for the answer. Answers are tool results and move into the temporary archive on the next user turn.
-- `view_image` uses the native DSH `read_image` schema and executor.
+- `exec_command` runs `cmd` synchronously in the host working directory with closed stdin. Windows uses PowerShell 7 (`-NoProfile`) and macOS/Linux use Bash. Optional `timeout_ms` is an integer from 1 to 14400000 milliseconds, defaulting to 120000. Other fields are ignored, including `workdir` and `yield_time_ms`. There are no background sessions or `write_stdin` calls.
+- `request_user_input` accepts a `questions` array. Each question has `id`, `header`, `question` and optional `options` with `label` and `description`. The native DSH UI waits for answers and returns `answers` with `id`, `selected` and optional `custom`. Results move into the archive on the next user turn.
+- `view_image` maps `path` to the native `read_image` field `file_path`. DSH handles downscaling and ignores optional `detail` values such as `high` or `original`.
 - `apply_patch` is a standard function tool on both Responses and Chat Completions. DSH `tool-fs` accepts patch text in the `input` field and handles file creation, updates, moves and deletion. Providers only need to support function calling.
 - Tested against DSH 0.2.2-rc.5 with local Responses and Chat Completions endpoints.
 
 ## Behavior
 
-- `shell_command` runs PowerShell 7 on Windows and Bash on macOS/Linux. It exposes only `command` and optional integer `timeout_s`. The default is 120 seconds and the maximum is four hours. `timeout_s` is converted to the native deadline internally; obsolete model-side fields are discarded.
 - Windows PowerShell starts with closed stdin and synchronizes the current, persisted Machine, and User `Path` values at process launch. Existing entries retain priority, environment variables are expanded, and strict sandbox failures degrade silently.
 - Standard output and standard error are budgeted independently. Each stream over 20 KiB spills to disk and returns a 6 KiB head and 14 KiB tail preview (aligned to UTF-8 boundaries) plus the spill path. Above 128 MiB per stream, or if spilling fails, DSH discards the spill file and retains only the bounded tail.
 - During folding, Codex Mode streams readable spills into the log as separate `[stdout]`, `[stderr]`, and `[status]` sections, without interpreting markers in command output. If the spill has expired or the session was restarted before folding, the journaled preview is used instead.

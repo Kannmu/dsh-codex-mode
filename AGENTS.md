@@ -24,16 +24,16 @@
 
 系统只暴露且永久只暴露四个原生工具，保持纯粹单线程（追求最高单核主频，不做多 Agent 编排）：
 
-* **Shell 执行原语（Windows 为 `shell_command`，macOS / Linux 为 `shell_command`）**：
+* **Shell 执行原语（`exec_command`）**：
   * 模型在 OS 中已是图灵完备的——代码编辑、全文检索、浏览器控制、文档解析、音视频处理均由模型按当前任务现场调用系统生态或编写短脚本完成，绝不封装专用工具。
-  * 双平台 Schema 严格统一：仅包含必填 `command` 与可选整数 `timeout_s`（单位秒，默认 120s，上限 4 小时），前台同步阻塞等待，不切后台轮询，防止陷入轮询循环。
+  * 各平台仅暴露必填字符串 `cmd` 与可选整数 `timeout_ms`（毫秒，默认 120000，范围 1–14400000）。前台同步执行，忽略其他字段，严禁将 `yield_time_ms` 用作硬超时。
   * 单次流式输出超过 `20 KiB` 溢盘，提供无 ANSI 的 `20 KiB`（前 `6 KiB` + 后 `14 KiB`）预览与溢盘路径。
 * **文件修改原语（`apply_patch`）**：
-  * 通过 DSH 原生文件工具提供 Codex Responses API 兼容的 patch 调用。
+  * 通过 DSH 原生文件工具执行标准函数调用，`input` 接收补丁文本。
 * **视觉输入原语（`view_image`）**：
-  * 纯像素通道的唯一补充（纯文本 stdout 无法传递图像），直接映射 DSH 原生 `read_image` 为 `view_image`，零二次封装。
+  * 必填字符串 `path` 映射到原生 `read_image` 的 `file_path`。兼容并忽略可选 `detail`，由 DSH 控制分辨率。
 
-* **用户交互原语（`ask_user_question`）**：直接挂载 DSH 原生提问插件，沿用默认等待和回答机制。
+* **用户交互原语（`request_user_input`）**：必填 `questions` 数组，每项包含 `id`、`header`、`question` 和可选 `options`（每项含 `label`、`description`）。沿用 DSH 原生界面、同步等待和回答机制。
 
 ### 2. 系统提示词：极简、客观、静态
 
@@ -65,13 +65,13 @@
 
 后续任何修改触发以下任意一条，必须直接驳回：
 
-1. **严禁新增第五工具或任何领域封装**：禁止添加 `read`/`write`/`edit`、`web`、`view`、`subagent`、`goal` 或任何 MCP 工具包装。
-2. **严禁在 Shell Schema 中恢复废弃字段**：模型侧永远只暴露 `command` 和可选 `timeout_s`，禁止恢复 `workdir`、`timeoutMs`、`description` 或提权参数。
+1. **严禁新增第五工具或任何领域封装**：禁止引入 Skills、MCP、文件读写、搜索或联网工具。
+2. **严禁引入 `write_stdin` 与后台轮询**：Shell Schema 只暴露 `cmd` 和可选 `timeout_ms`，禁止增加其他字段。
 3. **严禁向提示词或工具描述添加行为规训**：禁止写入“修改前先读文件”“优先使用某命令”“不要停在计划阶段”“验证后再汇报”“危险操作先确认”“如何省 Token”等任何规则、安全说教或工作流模板；禁止在提示词里罗列本机已装 CLI 列表。
 4. **严禁开启 `includeRuntimeContext` 或在中途改写历史前缀**：禁止注入时间戳、动态工作区状态、耗时/费用/轮数仪表盘、重复报错提醒或循环检测提示。
 5. **严禁针对具体 CLI 程序写特判补丁**：代码中不得出现 `rg`、`fd`、`git`、`python` 等具体可执行文件名的查找逻辑，不得硬编码探测 DSH/Electron 内部打包的二进制路径。
 6. **严禁引入大模型摘要与重型基础设施**：禁止调用 LLM 压缩历史；禁止在 `archive.js` 中引入自定义帧协议、WAL 逆向扫描恢复、文件截断或 `file.sync()`；禁止引入 Tree-sitter、语法约束传输层魔改、无头浏览器或前端 UI 定制。
-7. **严禁引入多 Agent / 子代理调度或目标状态机**：保持极致单线程执行。
+7. **严禁引入子 Agent、任务列表（`update_plan`）和目标模式（`create_goal` / `get_goal` / `update_goal`）**：保持单线程执行。
 8. **严禁破坏 Token 估算不变量**：严禁将 `outputTokens`/`totalTokens` 计入输入基线，严禁取消 `reserve` 的 `16384` 封顶，严禁跨越 `plugin:codex-mode/archive` 边界复用折叠前的过期 `usage`。
 
 ---

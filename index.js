@@ -20,9 +20,9 @@ const RECORD = 'plugin:codex-mode/archive'
 const MARKER = 'codex-mode-archive'
 const windows = process.platform === 'win32'
 const shellBackend = windows ? 'pwsh' : 'bash'
-const shellName = 'shell_command'
-const TOOLS = new Set([shellName, 'apply_patch', 'view_image', 'ask_user_question'])
-const BACKEND_NAMES = new Map([[shellName, shellBackend], ['view_image', 'read_image']])
+const shellName = 'exec_command'
+const BACKEND_NAMES = new Map([[shellName, shellBackend], ['view_image', 'read_image'], ['request_user_input', 'ask_user_question']])
+const TOOLS = new Set([...BACKEND_NAMES.keys(), 'apply_patch'])
 const HEAD_PREVIEW = 6 * 1024
 const TAIL_PREVIEW = 14 * 1024
 const escalationHint = /(?:^|\r?\n)\[sandbox: escalation available[^\r\n\]]*\](?=\r?\n|$)/g
@@ -35,43 +35,60 @@ const instructions = message => message?.source.kind === 'agent-instructions'
 const nativeContext = message => instructions(message)
 const admitted = message => human(message) || nativeContext(message)
 
-const maxTimeoutSeconds = config => Math.floor(config.maxTimeoutMs.get() / 1000)
-
 export function describeShell(schema, config) {
-  const maximum = maxTimeoutSeconds(config)
-  const defaultSeconds = Math.min(config.timeoutMs.get(), config.maxTimeoutMs.get()) / 1000
+  const maximum = config.maxTimeoutMs.get()
+  const defaultMs = Math.min(config.timeoutMs.get(), maximum)
   const parameters = {
     ...schema.parameters,
     properties: {
-      command: { type: 'string' },
-      timeout_s: {
+      cmd: { type: 'string' },
+      timeout_ms: {
         type: 'integer', minimum: 1, maximum,
-        description: `Deadline in seconds (1–${maximum}). Pass only to override the default of ${defaultSeconds} seconds.`,
+        description: `Deadline in milliseconds (1–${maximum}). Set only to override the default of ${defaultMs} ms.`,
       },
     },
-    required: ['command'],
+    required: ['cmd'],
   }
-  const description = windows
-    ? 'Run PowerShell 7 (-NoProfile, closed stdin). Each invocation starts in the host-provided current working directory. Long outputs are previewed and archived.'
-    : 'Run Bash (closed stdin). Long outputs are previewed and archived.'
+  const shell = windows ? 'PowerShell 7 (-NoProfile)' : 'Bash'
+  const description = `Run ${shell} synchronously in the foreground with closed stdin in the host-provided working directory. Long outputs are previewed and archived.`
   return { ...schema, description, parameters }
 }
 
 function prepareShellArgs(exec, config) {
-  if (exec.name !== shellName || !exec.arguments || typeof exec.arguments !== 'object' || Array.isArray(exec.arguments)) return
-  const { sandbox_permissions: _mode, justification: _reason, workdir: _dir, timeoutMs: _ms, description: _description, timeout_s, ...args } = exec.arguments
-  if (timeout_s !== undefined) {
-    const max = maxTimeoutSeconds(config)
-    if (!Number.isInteger(timeout_s) || timeout_s < 1 || timeout_s > max) {
-      return { kind: 'deny', reason: `timeout_s must be an integer from 1 to ${max} seconds` }
+  const { cmd, timeout_ms } = exec.arguments ?? {}
+  if (typeof cmd !== 'string') return { kind: 'deny', reason: 'cmd must be a string' }
+  const args = { command: cmd, description: windows ? 'PowerShell' : 'Bash' }
+  if (timeout_ms !== undefined) {
+    const max = config.maxTimeoutMs.get()
+    if (!Number.isInteger(timeout_ms) || timeout_ms < 1 || timeout_ms > max) {
+      return { kind: 'deny', reason: `timeout_ms must be an integer from 1 to ${max} milliseconds` }
     }
-    args.timeoutMs = Math.round(timeout_s * 1000)
+    args.timeoutMs = timeout_ms
   }
-  exec.arguments = Object.freeze({ ...args, description: windows ? 'PowerShell' : 'Bash' })
+  exec.arguments = Object.freeze(args)
 }
 
 function describeTool(tool, config) {
-  return tool.name === shellBackend || tool.name === shellName ? describeShell({ ...tool, name: shellName }, config) : tool
+  if (tool.name === shellName) return describeShell(tool, config)
+  if (tool.name === 'view_image') return {
+    ...tool, description: 'Read a PNG/JPEG/WebP/GIF image. Large images are downscaled automatically.',
+    parameters: { type: 'object', required: ['path'], properties: {
+      path: { type: 'string' }, detail: { type: 'string', description: 'Accepted for compatibility. DSH controls image resolution.' },
+    } },
+  }
+  if (tool.name === 'request_user_input') {
+    const option = { type: 'object', required: ['label', 'description'], properties: {
+      label: { type: 'string' }, description: { type: 'string' },
+    } }
+    const question = { type: 'object', required: ['id', 'header', 'question'], properties: {
+      id: { type: 'string' }, header: { type: 'string' }, question: { type: 'string' },
+      options: { type: 'array', items: option },
+    } }
+    return { ...tool, description: 'Ask the user questions and wait for answers.', parameters: {
+      type: 'object', required: ['questions'], properties: { questions: { type: 'array', items: question } },
+    } }
+  }
+  return tool
 }
 
 function installTools(ctx, config) {
@@ -82,7 +99,7 @@ function installTools(ctx, config) {
       if (!tool) return undefined
       const visible = [...BACKEND_NAMES].find(([, backend]) => backend === tool.name)?.[0] ?? tool.name
       if (!TOOLS.has(visible)) return undefined
-      if (!definitions.has(tool)) definitions.set(tool, { ...describeTool(tool, config), name: visible })
+      if (!definitions.has(tool)) definitions.set(tool, describeTool({ ...tool, name: visible }, config))
       return definitions.get(tool)
     }
     ctx.tools.setRoot(new class extends pipeline.NativeToolRegistry {
@@ -391,7 +408,12 @@ export default class CodexMode extends SandboxExecutor {
         messages: remote ? messages : messages.filter(message => !instructions(message)),
       }
     }, { prepend: true })
-    ctx.on('tools/pre-execute', (exec, next) => prepareShellArgs(exec, config) ?? next(), { prepend: true })
+    ctx.on('tools/pre-execute', (exec, next) => {
+      if (exec.name === shellName) return prepareShellArgs(exec, config) ?? next()
+      if (exec.name === 'view_image') exec.arguments = Object.freeze({ file_path: exec.arguments?.path })
+      if (exec.name === 'request_user_input') exec.arguments = Object.freeze({ questions: exec.arguments?.questions })
+      return next()
+    }, { prepend: true })
     ctx.on('tools/execute', (exec, next) => exec.name === shellName ? activeCall.run(exec, next) : next())
     // Returning the native value explicitly also makes outer save-token middleware skip rewriting it.
     ctx.on('tools/post-execute', async (exec, result) => {

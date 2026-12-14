@@ -29,7 +29,8 @@ import { archive } from '../archive.js'
 import manifest from '../package.json' with { type: 'json' }
 
 const windows = process.platform === 'win32'
-const shellName = 'shell_command'
+const shellName = 'exec_command'
+const toolNames = ['apply_patch', shellName, 'request_user_input', 'view_image']
 const patch = fileURLToPath(new URL('../' + manifest.dsh.bundle.patch, import.meta.url))
 const [{ insert: [row] }] = loadOverlayPatches(manifest.name, patch)
 const baseUrl = new URL('../package.json', import.meta.url).href
@@ -39,8 +40,8 @@ const allText = messages => blocks(messages).filter(block => block.type === 'tex
 const user = (value, extra = []) => createUserMessage({ content: [text(value), ...extra], source: { kind: 'user' } })
 const delta = (value, index = 0) => ({ type: 'text-delta', index, text: value })
 const call = (id, name, args, index = 1) => ({ type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: JSON.stringify(args) } })
-const shellFields = ['command', 'timeout_s']
-const shellArgs = command => ({ command })
+const shellFields = ['cmd', 'timeout_ms']
+const shellArgs = cmd => ({ cmd })
 const patchArgs = body => ({ input: `*** Begin Patch\n${body}\n*** End Patch` })
 const shell = (id, command, args) => call(id, shellName, { ...shellArgs(command), ...args })
 const consoleProbe = `Add-Type -Name ConsoleProbe -Namespace CodexMode -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();'`
@@ -134,20 +135,20 @@ async function logged(dir) {
 }
 
 function assertShellSchema(schema, name) {
-  assert.equal(schema.description, process.platform === 'win32'
-    ? 'Run PowerShell 7 (-NoProfile, closed stdin). Each invocation starts in the host-provided current working directory. Long outputs are previewed and archived.'
-    : 'Run Bash (closed stdin). Long outputs are previewed and archived.')
-  assert.deepEqual(schema.parameters.required, ['command'])
+  assert.equal(schema.name, name)
+  assert.match(schema.description, windows ? /PowerShell 7 \(-NoProfile\)/ : /Bash/)
+  assert.match(schema.description, /foreground.*closed stdin.*host-provided working directory/)
+  assert.deepEqual(schema.parameters.required, ['cmd'])
   assert.deepEqual(schema.parameters.properties, {
-    command: { type: 'string' },
-    timeout_s: { type: 'integer', minimum: 1, maximum: 14400,
-      description: 'Deadline in seconds (1–14400). Pass only to override the default of 120 seconds.' },
+    cmd: { type: 'string' },
+    timeout_ms: { type: 'integer', minimum: 1, maximum: 14400000,
+      description: 'Deadline in milliseconds (1–14400000). Set only to override the default of 120000 ms.' },
   })
 }
 
 test('bundle selects exactly one matching shell and prompt per host', () => {
   for (const [platform, name, system] of [
-    ['win32', 'shell_command', 'Windows with PowerShell 7'], ['darwin', 'shell_command', 'macOS with Bash'], ['linux', 'shell_command', 'Linux with Bash'],
+    ['win32', shellName, 'Windows with PowerShell 7'], ['darwin', shellName, 'macOS with Bash'], ['linux', shellName, 'Linux with Bash'],
   ]) {
     assertBundlePlatform(manifest.dsh.bundle.platforms, platform)
     const plugins = interpolate({ process: { platform } }, row.config.plugins)
@@ -155,7 +156,7 @@ test('bundle selects exactly one matching shell and prompt per host', () => {
     assert.equal(includeRuntimeContext, false)
     assert.equal(prefix, [
       'You are running in ' + system + '.',
-      'Available tools: `' + name + '` (supports custom timeout), `apply_patch`, `view_image`, and `ask_user_question`.',
+      'Available tools: `' + name + '` (supports custom timeout), `apply_patch`, `view_image`, and `request_user_input`.',
       'On each new user message, past tool calls and tool outputs are archived to a temporary log file to keep context clean, while all user messages and your text responses remain in history. If you need earlier tool outputs, read or search the archived log file via `' + name + '`.',
       'A reply without a tool call ends the turn.',
       '',
@@ -214,9 +215,9 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
     : "printf 'a%.0s' {1..9000}; printf '原文\\033[31mANSI\\033[0m'"
   const large = windows ? "[Console]::Write('HEAD' + ('界' * 25000) + 'TAIL')" : "printf HEAD; printf '界%.0s' {1..25000}; printf TAIL"
   const f = await fixture(t, [
-    () => [delta('开始'), shell('one', out, { timeout_s: 600, sandbox_permissions: 'require_escalated', justification: 'no wider' })],
+    () => [delta('开始'), shell('one', out, { timeout_ms: 600000, sandbox_permissions: 'require_escalated', justification: 'no wider' })],
     () => [delta('中间'), shell('two', large)],
-    () => [delta('看图'), call('image', 'view_image', { file_path: 'pixel.png' })],
+    () => [delta('看图'), call('image', 'view_image', { path: 'pixel.png' }), call('detail', 'view_image', { path: 'pixel.png', detail: 'original' }, 2)],
     () => [delta('完成'), call('blocked', 'unrelated_scoped', {})],
     () => [delta('最终回复')],
     () => [delta('第二轮')],
@@ -236,7 +237,7 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   const sys = interpolate({ process }, row.config.plugins[0].config).prefix
   for (let i = 0; i < 5; i++) {
     const { messages, tools } = requests[i]
-    assert.deepEqual(tools.map(tool => tool.name).sort(), ['apply_patch', 'ask_user_question', shellName, 'view_image'])
+    assert.deepEqual(tools.map(tool => tool.name).sort(), toolNames)
     const schema = tools.find(tool => tool.name === shellName)
     assertShellSchema(schema, shellName)
     assert.deepEqual(messages[0].content, [text(sys)])
@@ -252,7 +253,11 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   const head = 'HEAD' + '界'.repeat(Math.floor((6144 - 4) / 3))
   const tail = '界'.repeat(Math.floor((14336 - 4) / 3)) + 'TAIL'
   assert.ok(allText(requests[2].messages).some(value => value.includes(`${head}\n[${Buffer.byteLength(full) - 20480} bytes omitted]\n${tail}`)))
-  assert.ok(requests[3].messages.some(m => m.role === 'tool' && m.content.some(block => block.type === 'image')), JSON.stringify(requests[3].messages.at(-1)))
+  const image = requests[0].tools.find(t => t.name === 'view_image').parameters
+  assert.deepEqual(image.required, ['path'])
+  assert.equal(image.properties.path.type, 'string')
+  assert.equal(image.properties.detail.type, 'string')
+  assert.equal(requests[3].messages.filter(m => m.role === 'tool' && m.content.some(block => block.type === 'image')).length, 2)
   agent.followup(user('第二条'))
   await agent.whenIdle()
   assert.deepEqual(errors, [])
@@ -320,7 +325,7 @@ test('repeated context pressure archives older steps and keeps the latest comple
       const step = i + 1
       const chunks = [delta(`progress ${step}  `), shell(`step-${step}`, `echo output-${step}`)]
       if (step === 5 || step === 7) {
-        chunks.push(call(`batch-${step}`, shellName, { command: `echo batch-output-${step}` }, 2))
+        chunks.push(call(`batch-${step}`, shellName, { cmd: `echo batch-output-${step}` }, 2))
         chunks.push({ type: 'usage', usage: { inputTokens: 90_000, outputTokens: 20 } })
       }
       return chunks
@@ -536,29 +541,52 @@ Start-Process $pwsh -Verb Open -WhatIf
   assert.doesNotMatch(output, /\[exit code:/)
 })
 
-test('shell validates seconds and ignores obsolete native arguments', async t => {
-  const invalid = [0, 1.5, '10', null, 14401]
+test('shell validates milliseconds and forwards only native arguments', async t => {
+  const invalid = [0, 1.5, '10', null, 14400001]
+  const extra = { yield_time_ms: 1, workdir: 'missing', timeoutMs: 1, timeout_s: 1, shell: 'other', login: true, tty: true,
+    max_output_tokens: 1, sandbox_permissions: 'bogus', justification: 'ignored', description: 'ignored', command: 'ignored' }
   const f = await fixture(t, [
-    ...invalid.map((timeout_s, i) => () => [shell(`invalid-${i}`, "'must not run'", { timeout_s })]),
-    () => [shell('valid', "echo 'ran in workspace'", { timeout_s: 14400, timeoutMs: 1, workdir: 'does-not-exist' })],
+    ...invalid.map((timeout_ms, i) => () => [shell(`invalid-${i}`, "'must not run'", { timeout_ms })]),
+    () => [shell('invalid-cmd', 123)],
+    () => [shell('default', 'echo default', extra)],
+    () => [shell('valid', 'echo valid', { ...extra, timeout_ms: 14400000 })],
     () => [delta('done')],
   ])
-  f.agent.followup(user('check timeout_s'))
+  const received = []
+  f.ctx.on('tools/execute', (exec, next) => { received.push({ ...exec.arguments }); return next() })
+  f.agent.followup(user('check timeout_ms'))
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   const outputs = allText(f.requests.at(-1).messages.filter(m => m.role === 'tool'))
-  assert.equal(outputs.length, invalid.length + 1)
-  for (const output of outputs.slice(0, -1)) assert.match(output, /timeout_s must be an integer from 1 to 14400 seconds/)
-  assert.match(outputs.at(-1), /ran in workspace/)
+  assert.equal(outputs.length, invalid.length + 3)
+  for (const output of outputs.slice(0, -3)) assert.match(output, /timeout_ms must be an integer from 1 to 14400000 milliseconds/)
+  assert.match(outputs.at(-3), /cmd must be a string/)
+  assert.match(outputs.at(-2), /default/)
+  assert.match(outputs.at(-1), /valid/)
+  const description = windows ? 'PowerShell' : 'Bash'
+  assert.deepEqual(received, [{ command: 'echo default', description }, { command: 'echo valid', description, timeoutMs: 14400000 }])
+  assert.equal(f.ctx.agentPresets.serviceFor(f.agent, 'shell').resolve(received[0]).timeoutMs, 120000)
+})
+
+test('legacy names and non-whitelisted tools cannot dispatch', async t => {
+  const names = ['shell_command', 'ask_user_question', 'read_image', windows ? 'pwsh' : 'bash', 'write_stdin']
+  const f = await fixture(t, [...names.map(name => () => [call(name, name, {})]), () => [delta('done')]])
+  const dispatched = []
+  f.ctx.on('tools/execute', (exec, next) => { dispatched.push(exec.name); return next() })
+  f.agent.followup(user('check aliases'))
+  await f.agent.whenIdle()
+  assert.deepEqual(f.errors, [])
+  assert.deepEqual(dispatched, [])
+  assert.deepEqual(f.requests.at(-1).messages.filter(m => m.role === 'tool').map(m => m.toolCallId), names)
 })
 
 // PATH_CASES
 test('foreground deadlines kill rather than promote; closed stdin and native error behavior', { timeout: 15_000 }, async t => {
   const f = await fixture(t, [
     () => [delta('first'), shell('stdin', windows ? "if ([Console]::ReadLine() -eq $null) { 'stdin closed' }; $PSStyle.OutputRendering; [Environment]::GetCommandLineArgs() | Select-Object -First 5" : "read -r line || echo 'stdin closed'")],
-    () => [delta('second'), shell('timeout', windows ? 'Start-Sleep -Seconds 10' : 'sleep 10', { timeout_s: 1 })],
+    () => [delta('second'), shell('timeout', windows ? 'Start-Sleep -Seconds 10' : 'sleep 10', { timeout_ms: 1000 })],
     () => [delta('third'), shell('exit', windows ? "cmd.exe /c exit 9; if ($?) { 'unexpected success' }; \"native=$LASTEXITCODE\"; exit $LASTEXITCODE" : "echo native=9; exit 9")],
-    () => [delta('fourth'), shell('background', "echo 'must not run'", { run_in_background: true })],
+    () => [delta('fourth'), shell('background', 'echo foreground', { run_in_background: true })],
     () => [delta('end')],
   ])
   f.agent.followup(user('check'))
@@ -571,7 +599,7 @@ test('foreground deadlines kill rather than promote; closed stdin and native err
   assert.doesNotMatch(outputs[1], /moved to background/)
   assert.match(outputs[2], /native=9\r?\n+\[exit code: 9\]/)
   assert.doesNotMatch(outputs[2], /NativeCommandExitException|unexpected success/)
-  assert.match(outputs[3], /run_in_background is disabled/)
+  assert.match(outputs[3], /foreground/)
 })
 
 test('cold session replay resumes the plain text log from the persisted session cursor', { timeout: 20_000 }, async t => {
@@ -646,10 +674,10 @@ test('one model step can batch native shell calls, but DSH runs them in order', 
   const f = await fixture(t, [() => [
     shell('first', windows ? "Start-Sleep -Milliseconds 400; Set-Content -LiteralPath batch.txt -Value 'first'; 'first done'"
       : "sleep 0.4; echo first > batch.txt; echo 'first done'"),
-    call('second', shellName, { command: windows
+    call('second', shellName, { cmd: windows
       ? "(Get-Content -LiteralPath batch.txt) + ' then second'; Set-Content -LiteralPath batch.txt -Value 'second'"
       : 'echo "$(cat batch.txt) then second"; echo second > batch.txt' }, 2),
-    call('third', shellName, { command: windows
+    call('third', shellName, { cmd: windows
       ? "(Get-Content -LiteralPath batch.txt) + ' then third'" : 'echo "$(cat batch.txt) then third"' }, 3),
   ], () => [delta('done')]])
   assert.equal(f.ctx.agentLoop.config.maxParallelToolCalls.get(), 10)
@@ -694,7 +722,7 @@ test('the real OpenAI-compatible adapter sends native startup context and stable
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   assert.equal(wire.length, 3)
-  assert.deepEqual(wire[0].tools.map(tool => tool.function.name).sort(), ['apply_patch', 'ask_user_question', shellName, 'view_image'])
+  assert.deepEqual(wire[0].tools.map(tool => tool.function.name).sort(), toolNames)
   assert.deepEqual(wire[2].tools, wire[0].tools)
   assert.deepEqual(wire[2].messages[0], wire[0].messages[0])
   assert.ok(JSON.stringify(wire[2].messages).includes(JSON.stringify(archivePath(f.dir)).slice(1, -1)))
@@ -770,7 +798,7 @@ test('Responses sends apply_patch as a function and replays paired results, whit
     assert.ok(request.tools.every(tool => tool.type === 'function'))
     assert.ok(!request.input.some(item => item.type?.startsWith('apply_patch')))
   }
-  assert.deepEqual(wire[0].tools.map(t => t.name).sort(), ['apply_patch', 'ask_user_question', shellName, 'view_image'])
+  assert.deepEqual(wire[0].tools.map(t => t.name).sort(), toolNames)
   const patchSchema = wire[0].tools.find(tool => tool.name === 'apply_patch').parameters
   assert.equal(patchSchema.properties.input.type, 'string')
   assert.ok(patchSchema.required.includes('input'))
@@ -804,9 +832,9 @@ test('Responses sends apply_patch as a function and replays paired results, whit
 })
 
 test('native user question returns the answer to the model and archives it on follow-up', { timeout: 10000 }, async t => {
-  const questions = [{ id: 'color', question: 'Which color?', options: [{ label: 'Blue' }, { label: 'Red' }] }]
+  const questions = [{ id: 'color', header: 'Color', question: 'Which color?', options: [{ label: 'Blue', description: 'Cool' }, { label: 'Red', description: 'Warm' }] }]
   const answer = { answers: [{ id: 'color', selected: ['Blue'] }] }
-  const f = await fixture(t, [() => [call('ask', 'ask_user_question', { questions })], () => [delta('chosen')], () => [delta('done')]])
+  const f = await fixture(t, [() => [call('ask', 'request_user_input', { questions })], () => [delta('chosen')], () => [delta('done')]])
   let asked
   f.ctx.on('user-questions/request', async request => {
     asked = request.questions
@@ -816,6 +844,12 @@ test('native user question returns the answer to the model and archives it on fo
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   assert.deepEqual(asked, questions)
+  const schema = f.requests[0].tools.find(t => t.name === 'request_user_input').parameters
+  assert.deepEqual(schema.required, ['questions'])
+  const item = schema.properties.questions.items
+  assert.deepEqual(item.required, ['id', 'header', 'question'])
+  assert.deepEqual(Object.keys(item.properties).sort(), ['header', 'id', 'options', 'question'])
+  assert.deepEqual(item.properties.options.items.required, ['label', 'description'])
   const reply = f.requests[1].messages.find(m => m.toolCallId === 'ask')
   assert.deepEqual(JSON.parse(allText([reply])[0]), answer)
   f.agent.followup(user('continue'))
