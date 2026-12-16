@@ -23,10 +23,11 @@ import SandboxPolicy, { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
 import Subprocess from '@deepseek-ai/dsh-subprocess-local'
 import UserQuestions from '@deepseek-ai/dsh-user-questions'
+import * as AskUser from '@deepseek-ai/dsh-tool-ask-user'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { archive, plain, streamPlain } from '../archive.js'
-import { preview } from '../index.js'
+import { archive, plain, streamPlain } from '../src/archive.js'
+import { preview } from '../src/index.js'
 import manifest from '../package.json' with { type: 'json' }
 
 const windows = process.platform === 'win32'
@@ -58,7 +59,7 @@ function assertFunctionTools(tools, api) {
   assert.ok(patchTool.parameters.required.includes('input'))
 }
 
-async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-completions', maxTokens) {
+async function fixture(t, steps, { window = 100_000, endpoint, api = 'openai-completions', maxTokens, preset = row.config } = {}) {
   const ctx = new Context({ baseUrl })
   const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-codex-test-'))
   const environment = { DSH_PROFILE_DIR: process.env.DSH_PROFILE_DIR, DSH_HOME: process.env.DSH_HOME, DSH_AGENTS_HOME: process.env.DSH_AGENTS_HOME }
@@ -87,7 +88,7 @@ async function fixture(t, steps, window = 100_000, endpoint, api = 'openai-compl
   await ctx.plugin(UserQuestions)
 
   await ctx.plugin(AgentPresets, { default: 'dsh-codex-mode' })
-  await ctx.plugin(AgentPreset, row.config)
+  await ctx.plugin(AgentPreset, preset)
   const roster = await ctx.agentPresets.list()
   assert.equal(roster.find(p => p.id === row.config.id)?.broken, undefined, JSON.stringify(roster))
   assert.ok(roster.some(p => p.id === row.config.id))
@@ -539,6 +540,9 @@ test('overflow retries step retention from one to zero, skipping one when it can
       f.agent.followup(user('start'))
       await f.agent.whenIdle()
       assert.deepEqual(f.errors, [])
+      for (const { messages } of f.requests.slice(earlierStep ? -2 : -1)) {
+        assert.deepEqual(allText(messages).filter(text => text.startsWith('Working directory: ')), [`Working directory: ${f.dir}`])
+      }
       const resultIds = ({ messages }) => messages.filter(m => m.role === 'tool').map(m => m.toolCallId)
       assert.deepEqual(f.requests.map(resultIds), earlierStep ? [[], ['old'], ['old', 'latest'], ['latest'], []] : [[], ['latest'], []])
       const events = f.agent.session.snapshotEvents()
@@ -645,6 +649,19 @@ test('shell validates milliseconds and forwards only native arguments', async t 
   assert.equal(f.ctx.agentPresets.serviceFor(f.agent, 'shell').resolve(received[0]).timeoutMs, 120000)
 })
 
+test('legacy executor restricts a global ask_user_question registered after the shell', async t => {
+  const plugins = row.config.plugins.filter(plugin => plugin.id !== 'tool-ask-user')
+  const { ctx, agent } = await fixture(t, [], { preset: { ...row.config, plugins } })
+  assert.equal(ctx.tools.setRoot, undefined)
+  assert.ok(ctx.tools.get(shellName, agent))
+  assert.equal(ctx.tools.get('request_user_input', agent), undefined)
+  await ctx.plugin(AskUser)
+  assert.ok(ctx.tools.get('ask_user_question'))
+  assert.ok(ctx.tools.get('request_user_input', agent))
+  assert.equal(ctx.tools.get('ask_user_question', agent), undefined)
+  assert.equal(ctx.tools.get('unrelated', agent), undefined)
+})
+
 test('legacy names and non-whitelisted tools cannot dispatch', async t => {
   const names = ['exec_command', 'shell_command', 'ask_user_question', 'write_stdin']
   const f = await fixture(t, [...names.map(name => () => [call(name, name, {})]), () => [delta('done')]])
@@ -657,7 +674,6 @@ test('legacy names and non-whitelisted tools cannot dispatch', async t => {
   assert.deepEqual(f.requests.at(-1).messages.filter(m => m.role === 'tool').map(m => m.toolCallId), names)
 })
 
-// PATH_CASES
 test('foreground deadlines kill rather than promote; closed stdin and native error behavior', { timeout: 15_000 }, async t => {
   const f = await fixture(t, [
     () => [delta('first'), shell('stdin', windows ? "if ([Console]::ReadLine() -eq $null) { 'stdin closed' }; $PSStyle.OutputRendering; [Environment]::GetCommandLineArgs() | Select-Object -First 5" : "read -r line || echo 'stdin closed'")],
@@ -816,7 +832,7 @@ test('the real OpenAI-compatible adapter sends native startup context and stable
   const key = process.env.DSH_CODEX_TEST_API_KEY
   process.env.DSH_CODEX_TEST_API_KEY = 'test-only-local-key'
   t.after(() => { if (key === undefined) delete process.env.DSH_CODEX_TEST_API_KEY; else process.env.DSH_CODEX_TEST_API_KEY = key })
-  const f = await fixture(t, [], 100_000, `http://127.0.0.1:${server.address().port}/v1`)
+  const f = await fixture(t, [], { endpoint: `http://127.0.0.1:${server.address().port}/v1` })
   await writeFile(join(f.dir, 'AGENTS.md'), 'Native workspace rule: preserve the startup fixture.')
   f.agent.followup(user('start'))
   await f.agent.whenIdle()
@@ -885,7 +901,7 @@ test('Responses sends apply_patch as a function and replays paired results, whit
   const key = process.env.DSH_CODEX_TEST_API_KEY
   process.env.DSH_CODEX_TEST_API_KEY = 'test-only-local-key'
   t.after(() => { if (key === undefined) delete process.env.DSH_CODEX_TEST_API_KEY; else process.env.DSH_CODEX_TEST_API_KEY = key })
-  const f = await fixture(t, [], 100_000, `http://127.0.0.1:${server.address().port}/v1`, 'openai-responses')
+  const f = await fixture(t, [], { endpoint: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-responses' })
   f.agent.followup(user('start'))
   await f.agent.whenIdle()
   f.agent.followup(user('continue'))

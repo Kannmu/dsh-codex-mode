@@ -120,22 +120,22 @@ function installTools(ctx, config) {
     const { NativeToolExecutor } = require('@deepseek-ai/dsh-tool-executor-native')
     const scope = scopeOf(ctx)
     const aliases = new Map(BACKEND_NAMES)
-    let restricted = false
-    function registerAliases() {
+    const denied = new Set()
+    function syncTools() {
       for (const [name, backend] of aliases) {
         const tool = ctx.tools.get(backend, scope)
         if (!tool) continue
         aliases.delete(name)
         ctx.tools.register({ ...tool, name })
       }
-      if (!restricted && ctx.tools.get(shellName, scope)) {
-        const deny = ctx.tools.definitions().map(tool => tool.name).filter(name => !TOOLS.has(name))
-        if (deny.length) ctx.tools.restrict({ deny })
-        restricted = true
-      }
+      // Legacy masks accumulate. Mark names before restrict emits tools/change again.
+      const deny = ctx.tools.definitions().map(tool => tool.name).filter(name => !TOOLS.has(name) && !denied.has(name))
+      if (!deny.length) return
+      for (const name of deny) denied.add(name)
+      ctx.tools.restrict({ deny })
     }
-    ctx.on('tools/change', registerAliases)
-    registerAliases()
+    ctx.on('tools/change', syncTools)
+    syncTools()
     ctx.tools.setExecutor(new class extends NativeToolExecutor {
       describe(tools) {
         const input = super.describe(tools.filter(tool => TOOLS.has(tool.name)))
@@ -335,7 +335,8 @@ async function refreshContext(ctx, agent, nodes, pending, signal, forceCwd = fal
   const cwd = await ctx.workingDirectory.ensure(agent, signal)
   const priorCwd = [...nodes.map(([, message]) => message), ...pending].findLast(cwdContext)
   if (forceCwd || cwdOf(priorCwd) !== cwd) {
-    if (priorCwd) refresh.cwdBefore = session.seq
+    refresh.cwdBefore = session.seq
+    session.append('user/message', createCwdMessage(cwd), { surfaceOp: 'append' })
   }
   const baseline = await loadBaselineInstructions({ cwd, maxBytes: 65536, signal }, ctx.fs)
   signal.throwIfAborted()
@@ -362,13 +363,13 @@ async function refreshContext(ctx, agent, nodes, pending, signal, forceCwd = fal
   return refresh
 }
 
-async function ensureCwdContext(ctx, agent, messages, signal, force = false) {
+async function ensureCwdContext(ctx, agent, messages, signal) {
   const session = agent.session
-  if (messages.some(cwdContext) && !force) return messages
+  if (messages.some(cwdContext)) return messages
   const cwd = await ctx.workingDirectory.ensure(agent, signal)
   const prior = session.deriveMessages().findLast(cwdContext)
-  if (!force && prior && cwdOf(prior) === cwd) return messages
-  return [createCwdMessage(cwd), ...messages.filter(message => !cwdContext(message))]
+  if (cwdOf(prior) === cwd) return messages
+  return [createCwdMessage(cwd), ...messages]
 }
 
 export async function fold(ctx, { agent, signal, modelSelection }, pending, overflow = 0) {
@@ -406,7 +407,7 @@ export async function fold(ctx, { agent, signal, modelSelection }, pending, over
   let noticeSeq = null
   let refresh
   if (!shouldFold && followup) {
-     refresh = await refreshContext(ctx, agent, nodes, pending, signal)
+    refresh = await refreshContext(ctx, agent, nodes, pending, signal)
     signal.throwIfAborted()
     if (!refresh.instructionsBefore && !refresh.cwdBefore) return false
   } else {
@@ -482,14 +483,10 @@ export default class CodexMode extends SandboxExecutor {
       if (decision.kind !== 'enter') return decision
       const messages = decision.messages.filter(admitted)
       const changed = await fold(ctx, payload, messages)
-      if (!changed) {
-       const visible = await ensureCwdContext(ctx, payload.agent, messages, payload.signal)
-        return { ...decision, messages: visible }
-      }
-      const visible = await ensureCwdContext(ctx, payload.agent, messages, payload.signal, Boolean(changed.cwdBefore))
+      if (!changed) return { ...decision, messages: await ensureCwdContext(ctx, payload.agent, messages, payload.signal) }
       return {
         ...decision, startsRequestSeries: true,
-        messages: visible.filter(message => !instructions(message)),
+        messages: messages.filter(human),
       }
     }, { prepend: true })
     ctx.on('tools/pre-execute', (exec, next) => {

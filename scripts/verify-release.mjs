@@ -10,7 +10,7 @@ import manifest from '../package.json' with { type: 'json' }
 const exec = promisify(execFile)
 const { name, version } = manifest
 const filename = `kannmu-dsh-codex-mode-${version}.tgz`
-const files = ['README.md', 'archive.js', 'cordis.patch.yml', 'icon.svg', 'index.js', 'locale/en.json', 'locale/zh.json', 'package.json']
+const files = ['README.md', 'src/archive.js', 'config/cordis.patch.yml', 'assets/icon.svg', 'src/index.js', 'locale/en.json', 'locale/zh.json', 'package.json']
 const sri = bytes => 'sha512-' + createHash('sha512').update(bytes).digest('base64')
 
 async function verifyRegistry(registry, integrity, timeout) {
