@@ -19,10 +19,9 @@ const appendPluginRecord = sessionApi.appendPluginRecord ?? require('@deepseek-a
 const RECORD = 'plugin:codex-mode/archive'
 const MARKER = 'codex-mode-archive'
 const windows = process.platform === 'win32'
-const shellBackend = windows ? 'pwsh' : 'bash'
-const shellName = 'exec_command'
-const BACKEND_NAMES = new Map([[shellName, shellBackend], ['request_user_input', 'ask_user_question']])
-const TOOLS = new Set([...BACKEND_NAMES.keys(), 'read_image', 'apply_patch'])
+const shellName = windows ? 'pwsh' : 'bash'
+const BACKEND_NAMES = new Map([['request_user_input', 'ask_user_question']])
+const TOOLS = new Set([shellName, ...BACKEND_NAMES.keys(), 'read_image', 'apply_patch'])
 const HEAD_PREVIEW = 6 * 1024
 const TAIL_PREVIEW = 14 * 1024
 const PREVIEW_BUDGET = HEAD_PREVIEW + TAIL_PREVIEW
@@ -58,13 +57,13 @@ export function describeShell(schema, config) {
   const parameters = {
     ...schema.parameters,
     properties: {
-      cmd: { type: 'string' },
+      command: { type: 'string' },
       timeout_ms: {
         type: 'integer', minimum: 1, maximum,
         description: `Deadline in milliseconds (1–${maximum}). Set only to override the default of ${defaultMs} ms.`,
       },
     },
-    required: ['cmd'],
+    required: ['command'],
   }
   const shell = windows ? 'PowerShell 7 (-NoProfile)' : 'Bash'
   const description = `Run ${shell} synchronously in the foreground with closed stdin in the host-provided working directory. Long outputs are previewed and archived.`
@@ -72,9 +71,9 @@ export function describeShell(schema, config) {
 }
 
 function prepareShellArgs(exec, config) {
-  const { cmd, timeout_ms } = exec.arguments ?? {}
-  if (typeof cmd !== 'string') return { kind: 'deny', reason: 'cmd must be a string' }
-  const args = { command: cmd, description: windows ? 'PowerShell' : 'Bash' }
+  const { command, timeout_ms } = exec.arguments ?? {}
+  if (typeof command !== 'string') return { kind: 'deny', reason: 'command must be a string' }
+  const args = { command, description: windows ? 'PowerShell' : 'Bash' }
   if (timeout_ms !== undefined) {
     const max = config.maxTimeoutMs.get()
     if (!Number.isInteger(timeout_ms) || timeout_ms < 1 || timeout_ms > max) {
@@ -121,6 +120,7 @@ function installTools(ctx, config) {
     const { NativeToolExecutor } = require('@deepseek-ai/dsh-tool-executor-native')
     const scope = scopeOf(ctx)
     const aliases = new Map(BACKEND_NAMES)
+    let restricted = false
     function registerAliases() {
       for (const [name, backend] of aliases) {
         const tool = ctx.tools.get(backend, scope)
@@ -128,10 +128,14 @@ function installTools(ctx, config) {
         aliases.delete(name)
         ctx.tools.register({ ...tool, name })
       }
+      if (!restricted && ctx.tools.get(shellName, scope)) {
+        const deny = ctx.tools.definitions().map(tool => tool.name).filter(name => !TOOLS.has(name))
+        if (deny.length) ctx.tools.restrict({ deny })
+        restricted = true
+      }
     }
     ctx.on('tools/change', registerAliases)
     registerAliases()
-    ctx.tools.restrict({ deny: ctx.tools.definitions().map(tool => tool.name).filter(name => !TOOLS.has(name)) })
     ctx.tools.setExecutor(new class extends NativeToolExecutor {
       describe(tools) {
         const input = super.describe(tools.filter(tool => TOOLS.has(tool.name)))
@@ -161,7 +165,7 @@ export async function preview(output) {
       }
     } }
     await streamPlain(capture, file)
-    if (small) return { ...output, text: decodeUtf8(small) }
+    if (small) return { ...output, text: decodeUtf8(small), truncated: false, spillPath: undefined }
     const headPreview = takeHead(decodeUtf8(head), HEAD_PREVIEW)
     const tailPreview = takeTail(decodeUtf8(tail, firstUtf8Byte(tail)), TAIL_PREVIEW)
     const omitted = Math.max(0, size - Buffer.byteLength(headPreview) - Buffer.byteLength(tailPreview))
@@ -329,7 +333,7 @@ async function refreshContext(ctx, agent, nodes, pending, signal, forceCwd = fal
   const { session } = agent
   const refresh = {}
   const cwd = await ctx.workingDirectory.ensure(agent, signal)
-  const priorCwd = [...nodes, ...pending].findLast(cwdContext)
+  const priorCwd = [...nodes.map(([, message]) => message), ...pending].findLast(cwdContext)
   if (forceCwd || cwdOf(priorCwd) !== cwd) {
     if (priorCwd) refresh.cwdBefore = session.seq
   }
@@ -446,14 +450,8 @@ class WindowsShell extends SandboxPwshExecutor {
     const command = hasSuffix ? spec.command : last
     if (!argv.slice(1, -2).some(arg => arg.toLowerCase() === '-noprofile')) argv.splice(1, 0, '-NoProfile')
     if (!argv.slice(1, -2).some(arg => arg.toLowerCase() === '-noninteractive')) argv.splice(1, 0, '-NonInteractive')
-    // Start-Process otherwise asks Windows for a fresh console, even from a hidden shell.
-    // An explicit WindowStyle takes precedence. PowerShell excludes NoNewWindow from the Verb parameter set.
-    const quietChildren = `$PSDefaultParameterValues['Start-Process:NoNewWindow'] = {
-      param($binding)
-      if ('WindowStyle' -notin $binding.BoundParameters) { $true }
-    }`
     const startup = `$utf8 = [Text.UTF8Encoding]::new($false); $OutputEncoding = $utf8; try { [Console]::InputEncoding = $utf8 } catch {}; try { [Console]::OutputEncoding = $utf8 } catch {}; $Error.Clear(); $ProgressPreference = 'SilentlyContinue'; $FormatEnumerationLimit = -1; $PSDefaultParameterValues['Out-File:Width'] = 4096; $PSDefaultParameterValues['Out-String:Width'] = 4096; `
-    argv[argv.length - 1] = `if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { ${start}${startup}${syncPath}; $PSStyle.OutputRendering = 'PlainText' }; ${quietChildren}; ${command}`
+    argv[argv.length - 1] = `if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { ${start}${startup}${syncPath}; $PSStyle.OutputRendering = 'PlainText' }; ${command}`
     return argv
   }
 }

@@ -30,7 +30,7 @@ import { preview } from '../index.js'
 import manifest from '../package.json' with { type: 'json' }
 
 const windows = process.platform === 'win32'
-const shellName = 'exec_command'
+const shellName = windows ? 'pwsh' : 'bash'
 const toolNames = ['apply_patch', shellName, 'read_image', 'request_user_input']
 const patch = fileURLToPath(new URL('../' + manifest.dsh.bundle.patch, import.meta.url))
 const [{ insert: [row] }] = loadOverlayPatches(manifest.name, patch)
@@ -41,8 +41,8 @@ const allText = messages => blocks(messages).filter(block => block.type === 'tex
 const user = (value, extra = []) => createUserMessage({ content: [text(value), ...extra], source: { kind: 'user' } })
 const delta = (value, index = 0) => ({ type: 'text-delta', index, text: value })
 const call = (id, name, args, index = 1) => ({ type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: JSON.stringify(args) } })
-const shellFields = ['cmd', 'timeout_ms']
-const shellArgs = cmd => ({ cmd })
+const shellFields = ['command', 'timeout_ms']
+const shellArgs = command => ({ command })
 const patchArgs = body => ({ input: `*** Begin Patch\n${body}\n*** End Patch` })
 const shell = (id, command, args) => call(id, shellName, { ...shellArgs(command), ...args })
 const consoleProbe = `Add-Type -Name ConsoleProbe -Namespace CodexMode -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();'`
@@ -149,9 +149,9 @@ function assertShellSchema(schema, name) {
   assert.equal(schema.name, name)
   assert.match(schema.description, windows ? /PowerShell 7 \(-NoProfile\)/ : /Bash/)
   assert.match(schema.description, /foreground.*closed stdin.*host-provided working directory/)
-  assert.deepEqual(schema.parameters.required, ['cmd'])
+  assert.deepEqual(schema.parameters.required, ['command'])
   assert.deepEqual(schema.parameters.properties, {
-    cmd: { type: 'string' },
+    command: { type: 'string' },
     timeout_ms: { type: 'integer', minimum: 1, maximum: 14400000,
       description: 'Deadline in milliseconds (1–14400000). Set only to override the default of 120000 ms.' },
   })
@@ -159,7 +159,7 @@ function assertShellSchema(schema, name) {
 
 test('bundle selects exactly one matching shell and prompt per host', () => {
   for (const [platform, name, system] of [
-    ['win32', shellName, 'Windows with PowerShell 7'], ['darwin', shellName, 'macOS with Bash'], ['linux', shellName, 'Linux with Bash'],
+    ['win32', 'pwsh', 'Windows with PowerShell 7'], ['darwin', 'bash', 'macOS with Bash'], ['linux', 'bash', 'Linux with Bash'],
   ]) {
     assertBundlePlatform(manifest.dsh.bundle.platforms, platform)
     const plugins = interpolate({ process: { platform } }, row.config.plugins)
@@ -273,7 +273,7 @@ test('native tools, stable prefixes, long timeout, full spill, images, and repla
   await agent.whenIdle()
   assert.deepEqual(errors, [])
   assert.deepEqual(allText(requests[5].messages).filter(s => !s.startsWith('[Earlier')),
-    [sys, `Working directory: ${dir}`, '第一条 原样  ', '开始', '中间', '看图', '完成', '最终回复', '第二条'])
+    [sys, '第一条 原样  ', '开始', '中间', '看图', '完成', '最终回复', `Working directory: ${dir}`, '第二条'])
   assert.equal(requests[5].messages.filter(m => m.source.kind === 'codex-mode-cwd').length, 1)
   assert.ok(!blocks(requests[5].messages).some(block => ['tool-call', 'reasoning'].includes(block.type)))
   assert.deepEqual(requests[5].messages.find(m => m.source.kind === 'user').content, [text('第一条 原样  ')])
@@ -384,13 +384,29 @@ test('preview returns cleaned short spills without an omission marker', async t 
   assert.doesNotMatch(result.text, /omitted/)
 })
 
+test('eight concurrent spill previews preserve cleaned UTF-8 without false truncation', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-codex-preview-batch-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const paths = await Promise.all(Array.from({ length: 8 }, async (_, index) => {
+    const path = join(dir, `spill-${index}`)
+    await writeFile(path, `\x1b[36mstream-${index}\x1b[0m\rworking-${index}\r完成-${index}`)
+    return path
+  }))
+  const results = await Promise.all(paths.map(path => preview({ truncated: true, spillPath: path, text: '' })))
+  for (const [index, result] of results.entries()) {
+    assert.equal(result.text, `完成-${index}`)
+    assert.equal(result.truncated, false)
+    assert.equal(result.spillPath, undefined)
+  }
+})
+
 test('repeated context pressure archives older steps and keeps the latest complete tool batch', { timeout: 25_000 }, async t => {
   const f = await fixture(t, [
     ...Array.from({ length: 7 }, (_, i) => () => {
       const step = i + 1
       const chunks = [delta(`progress ${step}  `), shell(`step-${step}`, `echo output-${step}`)]
       if (step === 5 || step === 7) {
-        chunks.push(call(`batch-${step}`, shellName, { cmd: `echo batch-output-${step}` }, 2))
+        chunks.push(call(`batch-${step}`, shellName, { command: `echo batch-output-${step}` }, 2))
         chunks.push({ type: 'usage', usage: { inputTokens: 90_000, outputTokens: 20 } })
       }
       return chunks
@@ -579,40 +595,36 @@ exit $child.ExitCode
   assert.ok((await logged(f.dir)).some(e => e.type === 'tool/result' && e.callId === 'stop'))
 })
 
-test('Start-Process defaults to the shell console and accepts explicit window options', { skip: !windows, timeout: 15_000 }, async t => {
-  const childScript = `
-$ErrorActionPreference = 'Stop'
-${consoleProbe}
-[CodexMode.ConsoleProbe]::GetConsoleWindow().ToInt64()
-`
+test('Start-Process waits for real children with default and explicit window options', { skip: !windows, timeout: 15_000 }, async t => {
   const command = `
 $ErrorActionPreference = 'Stop'
-${consoleProbe}
 $pwsh = (Get-Process -Id $PID).Path
-$parent = [CodexMode.ConsoleProbe]::GetConsoleWindow().ToInt64()
-$child = Microsoft.PowerShell.Management\\Start-Process $pwsh -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', '${encodePwsh(childScript)}' -Wait -PassThru -RedirectStandardOutput console.txt
-if ($child.ExitCode -ne 0) { exit $child.ExitCode }
-"parent=$parent child=$(Get-Content -LiteralPath console.txt)"
-Start-Process $pwsh -WindowStyle Hidden -WhatIf
-Start-Process $pwsh -Verb Open -WhatIf
+foreach ($mode in 'default', 'hidden') {
+  $options = @{}
+  if ($mode -eq 'hidden') { $options.WindowStyle = 'Hidden' }
+  $child = Start-Process $pwsh @options -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', '${encodePwsh('$PID')}' -Wait -PassThru -RedirectStandardOutput "$mode.txt"
+  $reported = [int](Get-Content -LiteralPath "$mode.txt")
+  if (!$child.HasExited -or $child.ExitCode -ne 0 -or $reported -ne $child.Id -or $reported -eq $PID) { throw 'Unexpected child status' }
+  "$mode exited pid=$reported"
+}
 `
   const f = await fixture(t, [() => [shell('console', command)], () => [delta('done')]])
   f.agent.followup(user('check child console'))
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   const output = allText(f.requests[1].messages.filter(m => m.role === 'tool')).join('')
-  assert.match(output, /parent=(-?\d+) child=\1(?:\r?\n|$)/)
-  assert.equal((output.match(/What if:/g) ?? []).length, 2)
+  assert.match(output, /default exited pid=[1-9]\d*/)
+  assert.match(output, /hidden exited pid=[1-9]\d*/)
   assert.doesNotMatch(output, /\[exit code:/)
 })
 
 test('shell validates milliseconds and forwards only native arguments', async t => {
   const invalid = [0, 1.5, '10', null, 14400001]
   const extra = { yield_time_ms: 1, workdir: 'missing', timeoutMs: 1, timeout_s: 1, shell: 'other', login: true, tty: true,
-    max_output_tokens: 1, sandbox_permissions: 'bogus', justification: 'ignored', description: 'ignored', command: 'ignored' }
+    max_output_tokens: 1, sandbox_permissions: 'bogus', justification: 'ignored', description: 'ignored', cmd: 'ignored' }
   const f = await fixture(t, [
     ...invalid.map((timeout_ms, i) => () => [shell(`invalid-${i}`, "'must not run'", { timeout_ms })]),
-    () => [shell('invalid-cmd', 123)],
+    () => [call('invalid-cmd', shellName, { command: 123 })],
     () => [shell('default', 'echo default', extra)],
     () => [shell('valid', 'echo valid', { ...extra, timeout_ms: 14400000 })],
     () => [delta('done')],
@@ -625,7 +637,7 @@ test('shell validates milliseconds and forwards only native arguments', async t 
   const outputs = allText(f.requests.at(-1).messages.filter(m => m.role === 'tool'))
   assert.equal(outputs.length, invalid.length + 3)
   for (const output of outputs.slice(0, -3)) assert.match(output, /timeout_ms must be an integer from 1 to 14400000 milliseconds/)
-  assert.match(outputs.at(-3), /cmd must be a string/)
+  assert.match(outputs.at(-3), /command must be a string/)
   assert.match(outputs.at(-2), /default/)
   assert.match(outputs.at(-1), /valid/)
   const description = windows ? 'PowerShell' : 'Bash'
@@ -634,7 +646,7 @@ test('shell validates milliseconds and forwards only native arguments', async t 
 })
 
 test('legacy names and non-whitelisted tools cannot dispatch', async t => {
-  const names = ['shell_command', 'ask_user_question', windows ? 'pwsh' : 'bash', 'write_stdin']
+  const names = ['exec_command', 'shell_command', 'ask_user_question', 'write_stdin']
   const f = await fixture(t, [...names.map(name => () => [call(name, name, {})]), () => [delta('done')]])
   const dispatched = []
   f.ctx.on('tools/execute', (exec, next) => { dispatched.push(exec.name); return next() })
@@ -720,7 +732,7 @@ test('cold session replay resumes the plain text log from the persisted session 
   await restored.agent.whenIdle()
   assert.deepEqual(f.errors, [])
   assert.deepEqual(allText(f.requests[4].messages.filter(m => !['codex-mode-archive', 'system-prompt'].includes(m.source.kind))).slice(-5),
-    ['turn one', 'two', 'middle', 'turn two', 'three'])
+    ['two', 'middle', 'turn two', `Working directory: ${f.dir}`, 'three'])
   const after = await logged(f.dir)
   assert.deepEqual(after.slice(0, before.length), before)
   assert.deepEqual(after.filter(e => e.type === 'tool/result').map(e => e.callId), ['before', 'middle'])
@@ -751,6 +763,8 @@ test('TEMP archive survives workspace changes', { timeout: 20_000 }, async t => 
   f.agent.followup(user('three'))
   await f.agent.whenIdle()
   assert.deepEqual(f.errors, [])
+  const cwdMessages = f.requests[4].messages.filter(message => message.source.kind === 'codex-mode-cwd')
+  assert.deepEqual(cwdMessages.map(message => message.content[0].text), [`Working directory: ${nextWorkspace}`])
   await assert.rejects(readdir(join(nextWorkspace, '.archived_context')), { code: 'ENOENT' })
   assert.deepEqual((await logged(f.dir)).filter(e => e.type === 'tool/result').map(e => e.callId), ['initial', 'moved'])
   const path = archivePath(f.dir)
@@ -762,10 +776,10 @@ test('one model step can batch native shell calls, but DSH runs them in order', 
   const f = await fixture(t, [() => [
     shell('first', windows ? "Start-Sleep -Milliseconds 400; Set-Content -LiteralPath batch.txt -Value 'first'; 'first done'"
       : "sleep 0.4; echo first > batch.txt; echo 'first done'"),
-    call('second', shellName, { cmd: windows
+    call('second', shellName, { command: windows
       ? "(Get-Content -LiteralPath batch.txt) + ' then second'; Set-Content -LiteralPath batch.txt -Value 'second'"
       : 'echo "$(cat batch.txt) then second"; echo second > batch.txt' }, 2),
-    call('third', shellName, { cmd: windows
+    call('third', shellName, { command: windows
       ? "(Get-Content -LiteralPath batch.txt) + ' then third'" : 'echo "$(cat batch.txt) then third"' }, 3),
   ], () => [delta('done')]])
   assert.equal(f.ctx.agentLoop.config.maxParallelToolCalls.get(), 10)

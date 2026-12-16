@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Codex Mode",
-    "description": "提供 exec_command、apply_patch、read_image 与 request_user_input，工具历史按会话写入私有纯文本归档。"
+    "description": "提供平台原生 shell、apply_patch、read_image 与 request_user_input，工具历史按会话写入私有纯文本归档。"
   }
 }

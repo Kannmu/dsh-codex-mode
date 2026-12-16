@@ -14,7 +14,7 @@
               prefix: !!js |-
                 (() => {
                   const windows = process.platform === 'win32'
-                  const shell = 'exec_command'
+                  const shell = windows ? 'pwsh' : 'bash'
                   const system = windows ? 'Windows with PowerShell 7' : process.platform === 'darwin' ? 'macOS with Bash' : 'Linux with Bash'
                   return `You are running in ${system}.
                 Available tools: \`${shell}\`, \`apply_patch\`, \`read_image\`, and \`request_user_input\`.

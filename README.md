@@ -8,7 +8,7 @@ Install `@kannmu/dsh-codex-mode` from `https://registry.npmjs.org/`, then choose
 
 ## Tools and compatibility
 
-- `exec_command` runs `cmd` synchronously in the host working directory with closed stdin. Windows uses PowerShell 7 with `-NoProfile` and `-NonInteractive`, UTF-8 output, quiet progress, and wide formatting defaults. macOS/Linux use Bash. Optional `timeout_ms` is an integer from 1 to 14400000 milliseconds, defaulting to 120000. Other fields are ignored, including `workdir` and `yield_time_ms`. There are no background sessions or `write_stdin` calls.
+- `pwsh` on Windows and `bash` on macOS/Linux run `command` synchronously in the host working directory with closed stdin. Windows uses PowerShell 7 with `-NoProfile` and `-NonInteractive`, UTF-8 output, quiet progress, and wide formatting defaults. Optional `timeout_ms` is an integer from 1 to 14400000 milliseconds, defaulting to 120000. Other fields are ignored, including `workdir` and `yield_time_ms`. There are no background sessions or `write_stdin` calls.
 - `request_user_input` accepts a `questions` array. Each question has `id`, `header`, `question` and optional `options` with `label` and `description`. The native DSH UI waits for answers and returns `answers` with `id`, `selected` and optional `custom`. Results move into the archive on the next user turn.
 - `read_image` is the native DSH image tool. It accepts `file_path`; DSH handles downscaling and opens the image location in the client.
 - `apply_patch` is a standard function tool on both Responses and Chat Completions. DSH `tool-fs` accepts patch text in the `input` field and handles file creation, updates, moves and deletion. Providers only need to support function calling.
